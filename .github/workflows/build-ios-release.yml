@@ -1,0 +1,293 @@
+name: Build & Attach Universal iPhone/iPad iOS App (.ipa)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach iOS .ipa to (e.g. v1.2.4)'
+        required: true
+        default: 'v1.2.4'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-universal:
+    name: Build Universal iPhone & iPad (.ipa & Simulator .app)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Pre-Compiled AOIDON Web Bundle from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || 'v1.2.4' }}
+        run: |
+          mkdir -p ios-shell/WebBundle
+          gh release download "$TAG" --pattern "*-web-bundle.zip" -D /tmp
+          unzip -q /tmp/*-web-bundle.zip -d ios-shell/WebBundle
+          ls -la ios-shell/WebBundle
+
+      - name: Generate Native Swift Universal iPhone & iPad Xcode Project
+        run: |
+          set -e
+          VER="${GITHUB_EVENT_INPUTS_TAG:-v1.2.4}"
+          VER_NUM="${VER#v}"
+          mkdir -p ios-shell/AOIDON/Assets.xcassets/AppIcon.appiconset
+
+          # Generate 1024x1024 App Icon from repo icon
+          ICON_SRC="ios-shell/WebBundle/assets/icon.*.png"
+          FIRST_ICON=$(ls $ICON_SRC 2>/dev/null | head -n 1 || echo "assets/icon.png")
+          sips -z 1024 1024 "$FIRST_ICON" --out ios-shell/AOIDON/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+
+          cat << 'EOF' > ios-shell/AOIDON/Assets.xcassets/AppIcon.appiconset/Contents.json
+          {
+            "images": [
+              {
+                "filename": "icon-1024.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": { "author": "xcode", "version": 1 }
+          }
+          EOF
+
+          cat << 'EOF' > ios-shell/AOIDON/AppDelegate.swift
+          import UIKit
+          import WebKit
+          import AVFoundation
+          import Network
+
+          final class LocalBundleServer {
+              private var listener: NWListener?
+              private let rootDir: URL
+              let port: UInt16 = 19787
+
+              init(rootDir: URL) {
+                  self.rootDir = rootDir
+              }
+
+              func start() {
+                  do {
+                      let params = NWParameters.tcp
+                      listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+                      listener?.newConnectionHandler = { [weak self] conn in
+                          self?.handleConnection(conn)
+                      }
+                      listener?.start(queue: .global(qos: .userInitiated))
+                  } catch {
+                      print("LocalBundleServer failed: \(error)")
+                  }
+              }
+
+              private func handleConnection(_ conn: NWConnection) {
+                  conn.start(queue: .global(qos: .userInitiated))
+                  conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+                      guard let self = self, let data = data, let req = String(data: data, encoding: .utf8) else {
+                          conn.cancel()
+                          return
+                      }
+                      let firstLine = req.components(separatedBy: "\r\n").first ?? "GET / HTTP/1.1"
+                      let parts = firstLine.components(separatedBy: " ")
+                      var rawPath = parts.count > 1 ? parts[1] : "/"
+                      if let qIdx = rawPath.firstIndex(of: "?") {
+                          rawPath = String(rawPath[..<qIdx])
+                      }
+                      rawPath = rawPath.removingPercentEncoding ?? rawPath
+                      if rawPath == "/" || rawPath.isEmpty {
+                          rawPath = "/index.html"
+                      }
+                      let cleanRel = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                      var fileURL = self.rootDir.appendingPathComponent(cleanRel)
+                      if !FileManager.default.fileExists(atPath: fileURL.path) {
+                          fileURL = self.rootDir.appendingPathComponent("index.html")
+                      }
+                      let body = (try? Data(contentsOf: fileURL)) ?? Data()
+                      let mime = Self.mimeType(for: fileURL.pathExtension.lowercased())
+                      let header = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                      var payload = Data(header.utf8)
+                      payload.append(body)
+                      conn.send(content: payload, completion: .contentProcessed { _ in
+                          conn.cancel()
+                      })
+                  }
+              }
+
+              private static func mimeType(for ext: String) -> String {
+                  switch ext {
+                  case "html": return "text/html; charset=utf-8"
+                  case "js", "mjs": return "application/javascript; charset=utf-8"
+                  case "css": return "text/css; charset=utf-8"
+                  case "json": return "application/json; charset=utf-8"
+                  case "png": return "image/png"
+                  case "jpg", "jpeg": return "image/jpeg"
+                  case "svg": return "image/svg+xml"
+                  case "ico": return "image/x-icon"
+                  case "ttf": return "font/ttf"
+                  case "woff": return "font/woff"
+                  case "woff2": return "font/woff2"
+                  case "wav": return "audio/wav"
+                  case "mp3": return "audio/mpeg"
+                  default: return "application/octet-stream"
+                  }
+              }
+          }
+
+          class StageViewController: UIViewController, WKUIDelegate, WKNavigationDelegate {
+              private var webView: WKWebView!
+              private var server: LocalBundleServer?
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = UIColor(red: 0.96, green: 0.95, blue: 0.93, alpha: 1.0)
+                  configureAudioSession()
+
+                  if let bundleRoot = Bundle.main.resourceURL?.appendingPathComponent("WebBundle") {
+                      let srv = LocalBundleServer(rootDir: bundleRoot)
+                      srv.start()
+                      self.server = srv
+                  }
+
+                  let config = WKWebViewConfiguration()
+                  config.allowsInlineMediaPlayback = true
+                  config.mediaTypesRequiringUserActionForPlayback = []
+                  config.preferences.javaScriptCanOpenWindowsAutomatically = true
+
+                  webView = WKWebView(frame: .zero, configuration: config)
+                  webView.translatesAutoresizingMaskIntoConstraints = false
+                  webView.uiDelegate = self
+                  webView.navigationDelegate = self
+                  webView.scrollView.contentInsetAdjustmentBehavior = .never
+                  webView.isOpaque = false
+                  webView.backgroundColor = .clear
+                  view.addSubview(webView)
+
+                  NSLayoutConstraint.activate([
+                      webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+                      webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                      webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+                  ])
+
+                  if let url = URL(string: "http://127.0.0.1:19787/index.html") {
+                      webView.load(URLRequest(url: url))
+                  }
+              }
+
+              private func configureAudioSession() {
+                  let session = AVAudioSession.sharedInstance()
+                  try? session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth, .allowAirPlay, .mixWithOthers])
+                  try? session.setActive(true)
+                  AVAudioSession.sharedInstance().requestRecordPermission { _ in }
+              }
+
+              @available(iOS 15.0, *)
+              func webView(_ webView: WKWebView,
+                           requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                           initiatedByFrame frame: WKFrameInfo,
+                           type: WKMediaCaptureType,
+                           decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+                  decisionHandler(.grant)
+              }
+          }
+
+          @main
+          class AppDelegate: UIResponder, UIApplicationDelegate {
+              var window: UIWindow?
+
+              func application(_ application: UIApplication,
+                               didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+                  let win = UIWindow(frame: UIScreen.main.bounds)
+                  win.rootViewController = StageViewController()
+                  win.makeKeyAndVisible()
+                  self.window = win
+                  return true
+              }
+          }
+          EOF
+
+          cat << EOF > ios-shell/project.yml
+          name: AOIDON
+          options:
+            bundleIdPrefix: com.aoidon
+            deploymentTarget:
+              iOS: "15.0"
+          targets:
+            AOIDON:
+              type: application
+              platform: iOS
+              sources:
+                - path: AOIDON
+                - path: WebBundle
+                  type: folder
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.aoidon.karaoke
+                  PRODUCT_NAME: AOIDON
+                  MARKETING_VERSION: "${VER_NUM}"
+                  CURRENT_PROJECT_VERSION: "124"
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                  INFOPLIST_KEY_CFBundleDisplayName: AOIDON
+                  INFOPLIST_KEY_LSRequiresIPhoneOS: YES
+                  INFOPLIST_KEY_NSMicrophoneUsageDescription: "AOIDON uses your microphone for real-time vocal pitch detection and 10,000-point karaoke scoring."
+                  INFOPLIST_KEY_NSLocalNetworkUsageDescription: "AOIDON uses your local Wi-Fi network for multiplayer QR Phone Mic Party mode."
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+                  INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: YES
+                  GENERATE_INFOPLIST_FILE: YES
+          EOF
+
+          cd ios-shell
+          brew install xcodegen || true
+          xcodegen generate
+
+      - name: Compile Universal iPhone & iPad .ipa (arm64) & Simulator .app
+        run: |
+          set -e
+          VER="${{ github.event.inputs.tag || 'v1.2.4' }}"
+          VER_NUM="${VER#v}"
+          cd ios-shell
+
+          # 1. Build for real iPhone & iPad devices (arm64)
+          xcodebuild -project AOIDON.xcodeproj \
+            -scheme AOIDON \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build-device \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+          mkdir -p Payload
+          cp -R build-device/Build/Products/Release-iphoneos/AOIDON.app Payload/AOIDON.app
+          codesign --force --deep --sign - Payload/AOIDON.app
+          zip -qry "$GITHUB_WORKSPACE/AOIDON-${VER_NUM}-ios-iphone-ipad-universal.ipa" Payload
+
+          # 2. Build for iPhone & iPad Xcode Simulator (arm64 + x86_64)
+          xcodebuild -project AOIDON.xcodeproj \
+            -scheme AOIDON \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -derivedDataPath build-sim \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+          cd build-sim/Build/Products/Release-iphonesimulator
+          zip -qry "$GITHUB_WORKSPACE/AOIDON-${VER_NUM}-ios-simulator-app.zip" AOIDON.app
+
+      - name: Upload Universal iPhone & iPad .ipa to Public Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || 'v1.2.4' }}
+        run: |
+          gh release upload "$TAG" \
+            "$GITHUB_WORKSPACE"/AOIDON-*-ios-iphone-ipad-universal.ipa \
+            "$GITHUB_WORKSPACE"/AOIDON-*-ios-simulator-app.zip \
+            --clobber
