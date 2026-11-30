@@ -25,20 +25,35 @@ jobs:
         run: |
           mkdir -p ios-shell/WebBundle
           gh release download "$TAG" --pattern "*-web-bundle.zip" -D /tmp
-          unzip -q /tmp/*-web-bundle.zip -d ios-shell/WebBundle
+          python3 - << 'PY'
+          import glob, os, zipfile
+          zpath = glob.glob("/tmp/*-web-bundle.zip")[0]
+          out_dir = "ios-shell/WebBundle"
+          with zipfile.ZipFile(zpath, "r") as zf:
+              for member in zf.infolist():
+                  rel = member.filename.replace("\\", "/").lstrip("/")
+                  if not rel or rel.endswith("/"):
+                      continue
+                  dest = os.path.join(out_dir, rel)
+                  os.makedirs(os.path.dirname(dest), exist_ok=True)
+                  with zf.open(member) as src, open(dest, "wb") as dst:
+                      dst.write(src.read())
+          PY
           ls -la ios-shell/WebBundle
 
       - name: Generate Native Swift Universal iPhone & iPad Xcode Project
+        env:
+          TAG: ${{ github.event.inputs.tag || 'v1.2.4' }}
         run: |
           set -e
-          VER="${GITHUB_EVENT_INPUTS_TAG:-v1.2.4}"
+          VER="${TAG:-v1.2.4}"
           VER_NUM="${VER#v}"
           mkdir -p ios-shell/AOIDON/Assets.xcassets/AppIcon.appiconset
 
-          # Generate 1024x1024 App Icon from repo icon
-          ICON_SRC="ios-shell/WebBundle/assets/icon.*.png"
-          FIRST_ICON=$(ls $ICON_SRC 2>/dev/null | head -n 1 || echo "assets/icon.png")
-          sips -z 1024 1024 "$FIRST_ICON" --out ios-shell/AOIDON/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          # Generate 1024x1024 App Icon from bundle or repo icon
+          FIRST_ICON=$(find ios-shell/WebBundle assets -name "*icon*.png" 2>/dev/null | head -n 1)
+          echo "Using icon source: $FIRST_ICON"
+          sips -s format png -z 1024 1024 "$FIRST_ICON" --out ios-shell/AOIDON/Assets.xcassets/AppIcon.appiconset/icon-1024.png
 
           cat << 'EOF' > ios-shell/AOIDON/Assets.xcassets/AppIcon.appiconset/Contents.json
           {
