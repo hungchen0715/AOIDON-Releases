@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach iOS .ipa to (e.g. v1.2.4)'
+        description: 'Release tag to attach iOS .ipa to (e.g. v1.3.1)'
         required: true
-        default: 'v1.2.4'
+        default: 'v1.3.1'
 
 permissions:
   contents: write
@@ -21,7 +21,7 @@ jobs:
       - name: Download Pre-Compiled AOIDON Web Bundle from Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.inputs.tag || 'v1.2.4' }}
+          TAG: ${{ github.event.inputs.tag || 'v1.3.1' }}
         run: |
           mkdir -p ios-shell/WebBundle
           gh release download "$TAG" --pattern "*-web-bundle.zip" -D /tmp
@@ -43,10 +43,10 @@ jobs:
 
       - name: Generate Native Swift Universal iPhone & iPad Xcode Project
         env:
-          TAG: ${{ github.event.inputs.tag || 'v1.2.4' }}
+          TAG: ${{ github.event.inputs.tag || 'v1.3.1' }}
         run: |
           set -e
-          VER="${TAG:-v1.2.4}"
+          VER="${TAG:-v1.3.1}"
           VER_NUM="${VER#v}"
           mkdir -p ios-shell/AOIDON/Assets.xcassets/AppIcon.appiconset
 
@@ -67,6 +67,71 @@ jobs:
             ],
             "info": { "author": "xcode", "version": 1 }
           }
+          EOF
+
+          cat << EOF > ios-shell/AOIDON/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>AOIDON</string>
+            <key>CFBundleExecutable</key>
+            <string>\$(EXECUTABLE_NAME)</string>
+            <key>CFBundleIdentifier</key>
+            <string>\$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>AOIDON</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER_NUM}</string>
+            <key>CFBundleVersion</key>
+            <string>131</string>
+            <key>LSRequiresIPhoneOS</key>
+            <true/>
+            <key>UILaunchScreen</key>
+            <dict/>
+            <key>UIRequiresFullScreen</key>
+            <false/>
+            <key>NSMicrophoneUsageDescription</key>
+            <string>AOIDON uses your microphone for real-time vocal pitch detection and 10,000-point karaoke scoring.</string>
+            <key>NSCameraUsageDescription</key>
+            <string>AOIDON uses your front camera for the Live Vocal Cam Mirror so you can check posture and mouth opening while singing.</string>
+            <key>NSLocalNetworkUsageDescription</key>
+            <string>AOIDON uses your local Wi-Fi network for local media playback and multiplayer QR Phone Mic Party mode.</string>
+            <key>UIBackgroundModes</key>
+            <array>
+              <string>audio</string>
+            </array>
+            <key>NSAppTransportSecurity</key>
+            <dict>
+              <key>NSAllowsArbitraryLoads</key>
+              <true/>
+              <key>NSAllowsArbitraryLoadsInWebContent</key>
+              <true/>
+              <key>NSAllowsLocalNetworking</key>
+              <true/>
+            </dict>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+            <key>UISupportedInterfaceOrientations~ipad</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationPortraitUpsideDown</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+          </dict>
+          </plist>
           EOF
 
           cat << 'EOF' > ios-shell/AOIDON/AppDelegate.swift
@@ -97,6 +162,57 @@ jobs:
                   }
               }
 
+              private func sendResponse(_ conn: NWConnection, status: String = "200 OK", contentType: String, body: Data) {
+                  let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Spotify-Token\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                  var payload = Data(header.utf8)
+                  payload.append(body)
+                  conn.send(content: payload, completion: .contentProcessed { _ in
+                      conn.cancel()
+                  })
+              }
+
+              private func handleSearchKaraoke(query: String, conn: NWConnection) {
+                  let q = (query + " karaoke instrumental").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                  guard let url = URL(string: "https://www.youtube.com/results?search_query=\(q)") else {
+                      sendResponse(conn, contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true,\"items\":[]}".utf8))
+                      return
+                  }
+                  var req = URLRequest(url: url)
+                  req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+                  URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+                      guard let self = self else { return }
+                      var items: [[String: String]] = []
+                      if let data = data, let html = String(data: data, encoding: .utf8) {
+                          if let regex = try? NSRegularExpression(pattern: "\"videoId\":\"([a-zA-Z0-9_-]{11})\".*?\"title\":\\{\"runs\":\\[\\{\"text\":\"([^\"]{2,120})\"") {
+                              let nsHtml = html as NSString
+                              let matches = regex.matches(in: html, range: NSRange(location: 0, length: nsHtml.length))
+                              var seen = Set<String>()
+                              for m in matches {
+                                  if m.numberOfRanges >= 3 {
+                                      let vid = nsHtml.substring(with: m.range(at: 1))
+                                      let title = nsHtml.substring(with: m.range(at: 2))
+                                      if !seen.contains(vid) {
+                                          seen.insert(vid)
+                                          items.append([
+                                              "youtubeVideoId": vid,
+                                              "sourceUrl": "https://www.youtube.com/watch?v=\(vid)",
+                                              "title": title,
+                                              "cleanTitle": title,
+                                              "artist": "Karaoke Backing",
+                                              "coverUrl": "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+                                          ])
+                                          if items.count >= 6 { break }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      let respObj: [String: Any] = ["ok": true, "items": items]
+                      let body = (try? JSONSerialization.data(withJSONObject: respObj)) ?? Data("{\"ok\":true,\"items\":[]}".utf8)
+                      self.sendResponse(conn, contentType: "application/json; charset=utf-8", body: body)
+                  }.resume()
+              }
+
               private func handleConnection(_ conn: NWConnection) {
                   conn.start(queue: .global(qos: .userInitiated))
                   conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
@@ -106,11 +222,31 @@ jobs:
                       }
                       let firstLine = req.components(separatedBy: "\r\n").first ?? "GET / HTTP/1.1"
                       let parts = firstLine.components(separatedBy: " ")
-                      var rawPath = parts.count > 1 ? parts[1] : "/"
-                      if let qIdx = rawPath.firstIndex(of: "?") {
-                          rawPath = String(rawPath[..<qIdx])
+                      let method = parts.first ?? "GET"
+                      if method == "OPTIONS" {
+                          self.sendResponse(conn, status: "204 No Content", contentType: "text/plain", body: Data())
+                          return
                       }
-                      rawPath = rawPath.removingPercentEncoding ?? rawPath
+                      let fullTarget = parts.count > 1 ? parts[1] : "/"
+                      let comps = URLComponents(string: "http://localhost\(fullTarget)")
+                      var rawPath = comps?.path ?? "/"
+
+                      // Native iPad/iPhone API for 1-Tap Karaoke Backing Search
+                      if rawPath == "/api/search-karaoke" {
+                          let q = comps?.queryItems?.first(where: { $0.name == "q" })?.value ?? ""
+                          self.handleSearchKaraoke(query: q, conn: conn)
+                          return
+                      }
+                      if rawPath == "/api/health" {
+                          self.sendResponse(conn, contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true,\"app\":\"AOIDON-iOS\"}".utf8))
+                          return
+                      }
+                      // Return JSON 404 for unknown /api/* paths so frontend falls back cleanly to direct LRCLIB / oEmbed
+                      if rawPath.hasPrefix("/api/") {
+                          self.sendResponse(conn, status: "404 Not Found", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"Use direct client fallback\"}".utf8))
+                          return
+                      }
+
                       if rawPath == "/" || rawPath.isEmpty {
                           rawPath = "/index.html"
                       }
@@ -121,12 +257,7 @@ jobs:
                       }
                       let body = (try? Data(contentsOf: fileURL)) ?? Data()
                       let mime = Self.mimeType(for: fileURL.pathExtension.lowercased())
-                      let header = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-                      var payload = Data(header.utf8)
-                      payload.append(body)
-                      conn.send(content: payload, completion: .contentProcessed { _ in
-                          conn.cancel()
-                      })
+                      self.sendResponse(conn, contentType: mime, body: body)
                   }
               }
 
@@ -150,9 +281,31 @@ jobs:
               }
           }
 
-          class StageViewController: UIViewController, WKUIDelegate, WKNavigationDelegate {
+          final class PassThroughClipView: UIView {
+              override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+                  let hit = super.hitTest(point, with: event)
+                  return hit === self ? nil : hit
+              }
+          }
+
+          class StageViewController: UIViewController, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
               private var webView: WKWebView!
+              private var ytClipView: PassThroughClipView!
+              private var ytWebView: WKWebView!
               private var server: LocalBundleServer?
+              private var ytDirectMode = false
+              private var ytModalHidden = false
+              private var ytRectVisible = false
+              private var ytMounted = false
+              private var ytPollTimer: Timer?
+              private let topBarClipInset: CGFloat = 58
+
+              private var safariUserAgent: String {
+                  if UIDevice.current.userInterfaceIdiom == .pad {
+                      return "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+                  }
+                  return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+              }
 
               override func viewDidLoad() {
                   super.viewDidLoad()
@@ -165,15 +318,29 @@ jobs:
                       self.server = srv
                   }
 
+                  // 1. Main AOIDON WebView
                   let config = WKWebViewConfiguration()
                   config.allowsInlineMediaPlayback = true
+                  config.allowsPictureInPictureMediaPlayback = true
+                  config.allowsAirPlayForMediaPlayback = true
                   config.mediaTypesRequiringUserActionForPlayback = []
                   config.preferences.javaScriptCanOpenWindowsAutomatically = true
+
+                  let ucc = WKUserContentController()
+                  let iosFlagScript = WKUserScript(
+                      source: "window.aoidonIOS = { isIOS: true, platform: 'ios', supportsNativeYouTube: true };",
+                      injectionTime: .atDocumentStart,
+                      forMainFrameOnly: true
+                  )
+                  ucc.addUserScript(iosFlagScript)
+                  ucc.add(self, name: "aoidonYT")
+                  config.userContentController = ucc
 
                   webView = WKWebView(frame: .zero, configuration: config)
                   webView.translatesAutoresizingMaskIntoConstraints = false
                   webView.uiDelegate = self
                   webView.navigationDelegate = self
+                  webView.customUserAgent = safariUserAgent
                   webView.scrollView.contentInsetAdjustmentBehavior = .never
                   webView.isOpaque = false
                   webView.backgroundColor = .clear
@@ -186,16 +353,265 @@ jobs:
                       webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
                   ])
 
-                  if let url = URL(string: "http://127.0.0.1:19787/index.html") {
+                  // 2. Clipped Native YouTube Player Container (passes through taps outside ytWebView, clips cleanly below 58px Top Bar)
+                  ytClipView = PassThroughClipView(frame: .zero)
+                  ytClipView.translatesAutoresizingMaskIntoConstraints = false
+                  ytClipView.backgroundColor = .clear
+                  ytClipView.clipsToBounds = true
+                  ytClipView.isUserInteractionEnabled = true
+                  view.addSubview(ytClipView)
+
+                  NSLayoutConstraint.activate([
+                      ytClipView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: topBarClipInset),
+                      ytClipView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                      ytClipView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      ytClipView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+                  ])
+
+                  let ytConfig = WKWebViewConfiguration()
+                  ytConfig.allowsInlineMediaPlayback = true
+                  ytConfig.allowsPictureInPictureMediaPlayback = true
+                  ytConfig.allowsAirPlayForMediaPlayback = true
+                  ytConfig.mediaTypesRequiringUserActionForPlayback = []
+                  ytConfig.preferences.javaScriptCanOpenWindowsAutomatically = true
+
+                  let ytUcc = WKUserContentController()
+                  ytUcc.add(self, name: "aoidonYTState")
+                  ytConfig.userContentController = ytUcc
+
+                  ytWebView = WKWebView(frame: .zero, configuration: ytConfig)
+                  ytWebView.uiDelegate = self
+                  ytWebView.navigationDelegate = self
+                  ytWebView.customUserAgent = safariUserAgent
+                  ytWebView.isOpaque = true
+                  ytWebView.backgroundColor = .black
+                  ytWebView.scrollView.isScrollEnabled = false
+                  ytWebView.scrollView.bounces = false
+                  ytWebView.layer.cornerRadius = 16
+                  ytWebView.layer.masksToBounds = true
+                  ytWebView.isHidden = true
+                  ytClipView.addSubview(ytWebView)
+
+                  // Load via localhost (Secure Context on iOS WebKit for Microphone + Camera!)
+                  if let url = URL(string: "http://localhost:19787/index.html") {
                       webView.load(URLRequest(url: url))
                   }
               }
 
               private func configureAudioSession() {
                   let session = AVAudioSession.sharedInstance()
-                  try? session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth, .allowAirPlay, .mixWithOthers])
+                  try? session.setCategory(
+                      .playAndRecord,
+                      mode: .default,
+                      options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .allowAirPlay, .mixWithOthers]
+                  )
                   try? session.setActive(true)
                   AVAudioSession.sharedInstance().requestRecordPermission { _ in }
+              }
+
+              private func updateYTVisibility() {
+                  let show = ytMounted && ytRectVisible && !ytModalHidden
+                  ytWebView.isHidden = !show
+              }
+
+              private func buildYouTubeEmbedHTML(videoId: String) -> String {
+                  let safeId = videoId.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "", options: .regularExpression)
+                  return """
+                  <!DOCTYPE html>
+                  <html>
+                  <head>
+                  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+                  <meta name="referrer" content="strict-origin-when-cross-origin">
+                  <style>
+                    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+                    #player { width: 100%; height: 100%; }
+                  </style>
+                  </head>
+                  <body>
+                  <div id="player"></div>
+                  <script src="https://www.youtube.com/iframe_api"></script>
+                  <script>
+                    var player = null;
+                    var pollTimer = null;
+                    function send(obj) {
+                      try { window.webkit.messageHandlers.aoidonYTState.postMessage(obj); } catch (e) {}
+                    }
+                    function onYouTubeIframeAPIReady() {
+                      player = new YT.Player('player', {
+                        width: '100%',
+                        height: '100%',
+                        videoId: '\(safeId)',
+                        playerVars: {
+                          autoplay: 1,
+                          playsinline: 1,
+                          rel: 0,
+                          modestbranding: 1,
+                          cc_load_policy: 1,
+                          enablejsapi: 1,
+                          origin: 'https://com.aoidon.karaoke'
+                        },
+                        events: {
+                          onReady: function(e) {
+                            try { e.target.playVideo(); } catch (err) {}
+                            if (pollTimer) clearInterval(pollTimer);
+                            pollTimer = setInterval(function() {
+                              if (!player || typeof player.getCurrentTime !== 'function') return;
+                              send({
+                                currentTime: player.getCurrentTime() || 0,
+                                duration: player.getDuration() || 0,
+                                playerState: player.getPlayerState()
+                              });
+                            }, 250);
+                          },
+                          onStateChange: function(e) {
+                            send({
+                              currentTime: player && player.getCurrentTime ? (player.getCurrentTime() || 0) : 0,
+                              duration: player && player.getDuration ? (player.getDuration() || 0) : 0,
+                              playerState: e.data
+                            });
+                          },
+                          onError: function(e) {
+                            send({ event: 'onError', code: e.data });
+                          }
+                        }
+                      });
+                    }
+                    window.__ytCmd = function(cmd, val) {
+                      if (!player) return;
+                      try {
+                        if (cmd === 'play') player.playVideo();
+                        else if (cmd === 'pause') player.pauseVideo();
+                        else if (cmd === 'seek') { player.seekTo(val, true); player.playVideo(); }
+                      } catch (e) {}
+                    };
+                  </script>
+                  </body>
+                  </html>
+                  """
+              }
+
+              private func mountYouTube(videoId: String, directMode: Bool) {
+                  ytPollTimer?.invalidate()
+                  ytPollTimer = nil
+                  ytDirectMode = directMode
+                  ytMounted = true
+                  ytModalHidden = false
+                  updateYTVisibility()
+
+                  let safeId = videoId.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "", options: .regularExpression)
+                  if directMode {
+                      ytWebView.scrollView.isScrollEnabled = true
+                      if let url = URL(string: "https://m.youtube.com/watch?v=\(safeId)") {
+                          ytWebView.load(URLRequest(url: url))
+                      }
+                      ytPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                          guard let self = self, self.ytMounted, self.ytDirectMode else { return }
+                          let js = """
+                          (function(){
+                            var v = document.querySelector('video');
+                            if (!v) return null;
+                            return { currentTime: v.currentTime || 0, duration: v.duration || 0, playerState: v.ended ? 0 : (v.paused ? 2 : 1) };
+                          })();
+                          """
+                          self.ytWebView.evaluateJavaScript(js) { res, _ in
+                              if let dict = res as? [String: Any] {
+                                  self.forwardYTEventToMain(dict)
+                              }
+                          }
+                      }
+                  } else {
+                      ytWebView.scrollView.isScrollEnabled = false
+                      let html = buildYouTubeEmbedHTML(videoId: safeId)
+                      // Official HTTPS bundle baseURL prevents YouTube Error 153 on iOS/iPadOS!
+                      ytWebView.loadHTMLString(html, baseURL: URL(string: "https://com.aoidon.karaoke/")!)
+                  }
+              }
+
+              private func unmountYouTube() {
+                  ytPollTimer?.invalidate()
+                  ytPollTimer = nil
+                  ytMounted = false
+                  ytRectVisible = false
+                  ytWebView.isHidden = true
+                  ytWebView.loadHTMLString("<html><body style='background:#000'></body></html>", baseURL: nil)
+              }
+
+              private func forwardYTEventToMain(_ dict: [String: Any]) {
+                  guard let jsonData = try? JSONSerialization.data(withJSONObject: dict),
+                        let jsonStr = String(data: jsonData, encoding: .utf8) else { return }
+                  DispatchQueue.main.async { [weak self] in
+                      self?.webView.evaluateJavaScript("window.__aoidonIOSYTEvent && window.__aoidonIOSYTEvent(\(jsonStr));", completionHandler: nil)
+                  }
+              }
+
+              func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+                  if message.name == "aoidonYTState", let dict = message.body as? [String: Any] {
+                      forwardYTEventToMain(dict)
+                      return
+                  }
+
+                  guard message.name == "aoidonYT", let body = message.body as? [String: Any],
+                        let cmd = body["cmd"] as? String else { return }
+
+                  DispatchQueue.main.async { [weak self] in
+                      guard let self = self else { return }
+                      switch cmd {
+                      case "mount":
+                          let vid = body["videoId"] as? String ?? ""
+                          let direct = body["directMode"] as? Bool ?? false
+                          if !vid.isEmpty {
+                              self.mountYouTube(videoId: vid, directMode: direct)
+                          }
+                      case "rect":
+                          let x = CGFloat((body["x"] as? NSNumber)?.doubleValue ?? 0)
+                          let y = CGFloat((body["y"] as? NSNumber)?.doubleValue ?? 0)
+                          let w = CGFloat((body["width"] as? NSNumber)?.doubleValue ?? 0)
+                          let h = CGFloat((body["height"] as? NSNumber)?.doubleValue ?? 0)
+                          let vis = body["visible"] as? Bool ?? true
+                          self.ytRectVisible = vis && w > 20 && h > 20
+                          self.ytWebView.frame = CGRect(x: x, y: y - self.topBarClipInset, width: w, height: h)
+                          self.updateYTVisibility()
+                      case "setHidden":
+                          self.ytModalHidden = body["hidden"] as? Bool ?? false
+                          self.updateYTVisibility()
+                      case "play":
+                          if self.ytDirectMode {
+                              self.ytWebView.evaluateJavaScript("var v=document.querySelector('video');if(v)v.play();", completionHandler: nil)
+                          } else {
+                              self.ytWebView.evaluateJavaScript("window.__ytCmd && window.__ytCmd('play');", completionHandler: nil)
+                          }
+                      case "pause":
+                          if self.ytDirectMode {
+                              self.ytWebView.evaluateJavaScript("var v=document.querySelector('video');if(v)v.pause();", completionHandler: nil)
+                          } else {
+                              self.ytWebView.evaluateJavaScript("window.__ytCmd && window.__ytCmd('pause');", completionHandler: nil)
+                          }
+                      case "seek":
+                          let sec = (body["seconds"] as? NSNumber)?.doubleValue ?? 0
+                          if self.ytDirectMode {
+                              self.ytWebView.evaluateJavaScript("var v=document.querySelector('video');if(v){v.currentTime=\(sec);v.play();}", completionHandler: nil)
+                          } else {
+                              self.ytWebView.evaluateJavaScript("window.__ytCmd && window.__ytCmd('seek', \(sec));", completionHandler: nil)
+                          }
+                      case "unmount":
+                          self.unmountYouTube()
+                      default:
+                          break
+                      }
+                  }
+              }
+
+              // Allow all YouTube/Google/localhost navigations inside the WebViews cleanly
+              func webView(_ webView: WKWebView,
+                           decidePolicyFor navigationAction: WKNavigationAction,
+                           decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                  if let url = navigationAction.request.url,
+                     let scheme = url.scheme?.lowercased(),
+                     scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
+                      decisionHandler(.cancel)
+                      return
+                  }
+                  decisionHandler(.allow)
               }
 
               @available(iOS 15.0, *)
@@ -235,6 +651,8 @@ jobs:
               platform: iOS
               sources:
                 - path: AOIDON
+                  excludes:
+                    - Info.plist
                 - path: WebBundle
                   type: folder
               settings:
@@ -242,19 +660,12 @@ jobs:
                   PRODUCT_BUNDLE_IDENTIFIER: com.aoidon.karaoke
                   PRODUCT_NAME: AOIDON
                   MARKETING_VERSION: "${VER_NUM}"
-                  CURRENT_PROJECT_VERSION: "124"
+                  CURRENT_PROJECT_VERSION: "131"
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1,2"
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-                  INFOPLIST_KEY_CFBundleDisplayName: AOIDON
-                  INFOPLIST_KEY_LSRequiresIPhoneOS: YES
-                  INFOPLIST_KEY_NSMicrophoneUsageDescription: "AOIDON uses your microphone for real-time vocal pitch detection and 10,000-point karaoke scoring."
-                  INFOPLIST_KEY_NSLocalNetworkUsageDescription: "AOIDON uses your local Wi-Fi network for multiplayer QR Phone Mic Party mode."
-                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
-                  INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-                  INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-                  INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: YES
-                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_FILE: AOIDON/Info.plist
+                  GENERATE_INFOPLIST_FILE: NO
           EOF
 
           cd ios-shell
@@ -264,7 +675,7 @@ jobs:
       - name: Compile Universal iPhone & iPad .ipa (arm64) & Simulator .app
         run: |
           set -e
-          VER="${{ github.event.inputs.tag || 'v1.2.4' }}"
+          VER="${{ github.event.inputs.tag || 'v1.3.1' }}"
           VER_NUM="${VER#v}"
           cd ios-shell
 
@@ -300,7 +711,7 @@ jobs:
       - name: Upload Universal iPhone & iPad .ipa to Public Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.inputs.tag || 'v1.2.4' }}
+          TAG: ${{ github.event.inputs.tag || 'v1.3.1' }}
         run: |
           gh release upload "$TAG" \
             "$GITHUB_WORKSPACE"/AOIDON-*-ios-iphone-ipad-universal.ipa \
