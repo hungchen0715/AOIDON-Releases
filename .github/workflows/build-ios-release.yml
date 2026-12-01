@@ -14,7 +14,7 @@ permissions:
 jobs:
   build-ios-universal:
     name: Build Universal iPhone & iPad (.ipa & Simulator .app)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
