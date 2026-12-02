@@ -91,7 +91,7 @@ jobs:
             <key>CFBundleShortVersionString</key>
             <string>${VER_NUM}</string>
             <key>CFBundleVersion</key>
-            <string>131</string>
+            <string>132</string>
             <key>LSRequiresIPhoneOS</key>
             <true/>
             <key>UILaunchScreen</key>
@@ -171,6 +171,375 @@ jobs:
                   })
               }
 
+              private func sendJSON(_ conn: NWConnection, status: String = "200 OK", obj: Any) {
+                  let body = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{\"ok\":false}".utf8)
+                  sendResponse(conn, status: status, contentType: "application/json; charset=utf-8", body: body)
+              }
+
+              private func splitArtistAndTitle(_ rawTitle: String, fallbackAuthor: String = "") -> (artist: String, title: String) {
+                  var cleaned = rawTitle
+                  if let rx = try? NSRegularExpression(pattern: "\\s*[\\(\\[【](official\\s*(music\\s*)?video|mv|lyrics?|karaoke|ktv|instrumental|hd|4k|audio)[\\)\\]】]", options: [.caseInsensitive]) {
+                      cleaned = rx.stringByReplacingMatches(in: cleaned, range: NSRange(location: 0, length: (cleaned as NSString).length), withTemplate: "")
+                  }
+                  cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                  for sep in [" - ", " – ", " — ", " | ", "｜"] {
+                      if let range = cleaned.range(of: sep) {
+                          let left = String(cleaned[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                          let right = String(cleaned[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                          if !left.isEmpty && !right.isEmpty {
+                              return (left, right)
+                          }
+                      }
+                  }
+                  let cleanAuthor = fallbackAuthor.replacingOccurrences(of: " - Topic", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespacesAndNewlines)
+                  return (cleanAuthor.isEmpty ? "YouTube" : cleanAuthor, cleaned.isEmpty ? "Untitled Song" : cleaned)
+              }
+
+              private func parseDurationMs(_ raw: String?) -> Int? {
+                  guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+                  let parts = s.split(separator: ":").compactMap { Int($0) }
+                  if parts.count == 2 { return (parts[0] * 60 + parts[1]) * 1000 }
+                  if parts.count == 3 { return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000 }
+                  return nil
+              }
+
+              private func collectYouTubePlaylistItems(from node: Any, items: inout [[String: Any]], seen: inout Set<String>) {
+                  if items.count >= 100 { return }
+                  if let arr = node as? [Any] {
+                      for child in arr { collectYouTubePlaylistItems(from: child, items: &items, seen: &seen) }
+                      return
+                  }
+                  guard let dict = node as? [String: Any] else { return }
+
+                  if let renderer = (dict["playlistVideoRenderer"] as? [String: Any]) ?? (dict["playlistPanelVideoRenderer"] as? [String: Any]),
+                     let vid = renderer["videoId"] as? String, !vid.isEmpty {
+                      if !seen.contains(vid) {
+                          seen.insert(vid)
+                          var rawTitle = vid
+                          if let titleDict = renderer["title"] as? [String: Any] {
+                              if let runs = titleDict["runs"] as? [[String: Any]] {
+                                  rawTitle = runs.compactMap { $0["text"] as? String }.joined()
+                              } else if let simple = titleDict["simpleText"] as? String {
+                                  rawTitle = simple
+                              }
+                          }
+                          var author = ""
+                          if let byline = (renderer["shortBylineText"] as? [String: Any]) ?? (renderer["longBylineText"] as? [String: Any]),
+                             let runs = byline["runs"] as? [[String: Any]] {
+                              author = runs.compactMap { $0["text"] as? String }.joined()
+                          }
+                          var durMs: Int? = nil
+                          if let lenSecStr = renderer["lengthSeconds"] as? String, let sec = Int(lenSecStr), sec > 0 {
+                              durMs = sec * 1000
+                          } else if let lenDict = renderer["lengthText"] as? [String: Any], let simple = lenDict["simpleText"] as? String {
+                              durMs = parseDurationMs(simple)
+                          }
+                          let parsed = splitArtistAndTitle(rawTitle, fallbackAuthor: author)
+                          var item: [String: Any] = [
+                              "sourceType": "youtube",
+                              "sourceUrl": "https://www.youtube.com/watch?v=\(vid)",
+                              "youtubeVideoId": vid,
+                              "title": parsed.title,
+                              "artist": parsed.artist,
+                              "coverUrl": "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+                          ]
+                          if let durMs = durMs { item["durationMs"] = durMs }
+                          items.append(item)
+                      }
+                      return
+                  }
+
+                  if let lockup = dict["lockupViewModel"] as? [String: Any],
+                     let vid = lockup["contentId"] as? String, vid.count == 11 {
+                      let contentType = lockup["contentType"] as? String
+                      if contentType == nil || contentType == "LOCKUP_CONTENT_TYPE_VIDEO" {
+                          if !seen.contains(vid) {
+                              seen.insert(vid)
+                              let meta = (lockup["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any]
+                              let rawTitle = (meta?["title"] as? [String: Any])?["content"] as? String ?? vid
+                              let rows = ((meta?["metadata"] as? [String: Any])?["contentMetadataViewModel"] as? [String: Any])?["metadataRows"] as? [[String: Any]] ?? []
+                              let author = ((rows.first?["metadataParts"] as? [[String: Any]])?.first?["text"] as? [String: Any])?["content"] as? String ?? ""
+                              let parsed = splitArtistAndTitle(rawTitle, fallbackAuthor: author)
+                              items.append([
+                                  "sourceType": "youtube",
+                                  "sourceUrl": "https://www.youtube.com/watch?v=\(vid)",
+                                  "youtubeVideoId": vid,
+                                  "title": parsed.title,
+                                  "artist": parsed.artist,
+                                  "coverUrl": "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+                              ])
+                          }
+                          return
+                      }
+                  }
+
+                  for (_, val) in dict {
+                      collectYouTubePlaylistItems(from: val, items: &items, seen: &seen)
+                  }
+              }
+
+              private func extractYouTubePlaylistFromHTML(_ html: String) -> (title: String, items: [[String: Any]]) {
+                  var playlistTitle = "YouTube Playlist"
+                  if let rx = try? NSRegularExpression(pattern: "<title>(.*?)</title>", options: [.caseInsensitive, .dotMatchesLineSeparators]),
+                     let m = rx.firstMatch(in: html, range: NSRange(location: 0, length: (html as NSString).length)),
+                     m.numberOfRanges >= 2 {
+                      let t = (html as NSString).substring(with: m.range(at: 1))
+                          .replacingOccurrences(of: " - YouTube", with: "")
+                          .trimmingCharacters(in: .whitespacesAndNewlines)
+                      if !t.isEmpty { playlistTitle = t }
+                  }
+
+                  var items: [[String: Any]] = []
+                  var seen = Set<String>()
+                  let markers = ["var ytInitialData = ", "window[\"ytInitialData\"] = "]
+                  for marker in markers {
+                      if let startRange = html.range(of: marker),
+                         let endRange = html.range(of: ";</script>", range: startRange.upperBound..<html.endIndex) {
+                          let jsonStr = String(html[startRange.upperBound..<endRange.lowerBound])
+                          if let jsonData = jsonStr.data(using: .utf8),
+                             let obj = try? JSONSerialization.jsonObject(with: jsonData) {
+                              collectYouTubePlaylistItems(from: obj, items: &items, seen: &seen)
+                              if !items.isEmpty { break }
+                          }
+                      }
+                  }
+                  return (playlistTitle, items)
+              }
+
+              private func extractYouTubeAtomXML(_ xml: String) -> (title: String, items: [[String: Any]]) {
+                  var playlistTitle = "YouTube Playlist"
+                  if let rx = try? NSRegularExpression(pattern: "<feed[\\s\\S]*?<title>([\\s\\S]*?)</title>", options: [.caseInsensitive]),
+                     let m = rx.firstMatch(in: xml, range: NSRange(location: 0, length: (xml as NSString).length)),
+                     m.numberOfRanges >= 2 {
+                      playlistTitle = (xml as NSString).substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                  }
+                  var items: [[String: Any]] = []
+                  if let entryRx = try? NSRegularExpression(pattern: "<entry>([\\s\\S]*?)</entry>", options: [.caseInsensitive]) {
+                      let nsXml = xml as NSString
+                      let matches = entryRx.matches(in: xml, range: NSRange(location: 0, length: nsXml.length))
+                      for m in matches {
+                          let block = nsXml.substring(with: m.range(at: 1))
+                          let nsBlock = block as NSString
+                          var vid = ""
+                          if let r = try? NSRegularExpression(pattern: "<yt:videoId>([^<]+)</yt:videoId>"),
+                             let mm = r.firstMatch(in: block, range: NSRange(location: 0, length: nsBlock.length)) {
+                              vid = nsBlock.substring(with: mm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                          }
+                          guard !vid.isEmpty else { continue }
+                          var rawTitle = vid
+                          if let r = try? NSRegularExpression(pattern: "<title>([\\s\\S]*?)</title>"),
+                             let mm = r.firstMatch(in: block, range: NSRange(location: 0, length: nsBlock.length)) {
+                              rawTitle = nsBlock.substring(with: mm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                          }
+                          var author = ""
+                          if let r = try? NSRegularExpression(pattern: "<name>([\\s\\S]*?)</name>"),
+                             let mm = r.firstMatch(in: block, range: NSRange(location: 0, length: nsBlock.length)) {
+                              author = nsBlock.substring(with: mm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                          }
+                          let parsed = splitArtistAndTitle(rawTitle, fallbackAuthor: author)
+                          items.append([
+                              "sourceType": "youtube",
+                              "sourceUrl": "https://www.youtube.com/watch?v=\(vid)",
+                              "youtubeVideoId": vid,
+                              "title": parsed.title,
+                              "artist": parsed.artist,
+                              "coverUrl": "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+                          ])
+                      }
+                  }
+                  return (playlistTitle, items)
+              }
+
+              private func fetchSingleYouTubeOEmbed(videoId: String, completion: @escaping ([String: Any]) -> Void) {
+                  let watchUrl = "https://www.youtube.com/watch?v=\(videoId)"
+                  let enc = watchUrl.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? watchUrl
+                  guard let url = URL(string: "https://www.youtube.com/oembed?url=\(enc)&format=json") else {
+                      completion([
+                          "sourceType": "youtube",
+                          "sourceUrl": watchUrl,
+                          "youtubeVideoId": videoId,
+                          "title": "YouTube \(videoId)",
+                          "artist": "YouTube",
+                          "coverUrl": "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg"
+                      ])
+                      return
+                  }
+                  URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+                      var title = "YouTube \(videoId)"
+                      var artist = "YouTube"
+                      if let self = self, let data = data,
+                         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                          let rawT = obj["title"] as? String ?? title
+                          let author = obj["author_name"] as? String ?? artist
+                          let parsed = self.splitArtistAndTitle(rawT, fallbackAuthor: author)
+                          title = parsed.title
+                          artist = parsed.artist
+                      }
+                      completion([
+                          "sourceType": "youtube",
+                          "sourceUrl": watchUrl,
+                          "youtubeVideoId": videoId,
+                          "title": title,
+                          "artist": artist,
+                          "coverUrl": "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg"
+                      ])
+                  }.resume()
+              }
+
+              private func handleResolveUrl(targetUrl: String, conn: NWConnection) {
+                  guard let parsedUrl = URL(string: targetUrl),
+                        let hostRaw = parsedUrl.host?.lowercased() else {
+                      sendJSON(conn, status: "400 Bad Request", obj: ["ok": false, "error": "Invalid URL"])
+                      return
+                  }
+                  let host = hostRaw.hasPrefix("www.") ? String(hostRaw.dropFirst(4)) : hostRaw
+                  let comps = URLComponents(url: parsedUrl, resolvingAgainstBaseURL: false)
+                  let queryItems = comps?.queryItems ?? []
+
+                  // 1. YouTube Video / Playlist / Radio Mix (zero-CORS native URLSession resolver!)
+                  if host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" || host == "youtu.be" {
+                      var videoId: String? = nil
+                      let pathComps = parsedUrl.pathComponents.filter { $0 != "/" }
+                      if host == "youtu.be" {
+                          videoId = pathComps.first
+                      } else if pathComps.first == "shorts" || pathComps.first == "embed" {
+                          videoId = pathComps.count > 1 ? pathComps[1] : nil
+                      } else {
+                          videoId = queryItems.first(where: { $0.name == "v" })?.value
+                      }
+                      let listId = queryItems.first(where: { $0.name == "list" })?.value
+
+                      if let listId = listId, !listId.isEmpty {
+                          let fetchPageUrlStr: String
+                          if let vid = videoId, !vid.isEmpty, (listId.hasPrefix("RD") || listId.hasPrefix("UL")) {
+                              fetchPageUrlStr = "https://www.youtube.com/watch?v=\(vid)&list=\(listId)"
+                          } else {
+                              fetchPageUrlStr = "https://www.youtube.com/playlist?list=\(listId)"
+                          }
+                          guard let pageUrl = URL(string: fetchPageUrlStr) else {
+                              sendJSON(conn, status: "400 Bad Request", obj: ["ok": false, "error": "Invalid playlist URL"])
+                              return
+                          }
+                          var req = URLRequest(url: pageUrl)
+                          req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+                          req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+                          req.setValue("CONSENT=YES+cb.20240101-01-p0.en+FX+999", forHTTPHeaderField: "Cookie")
+                          URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+                              guard let self = self else { return }
+                              if let data = data, let html = String(data: data, encoding: .utf8) {
+                                  let extracted = self.extractYouTubePlaylistFromHTML(html)
+                                  if !extracted.items.isEmpty {
+                                      self.sendJSON(conn, obj: [
+                                          "ok": true,
+                                          "kind": "playlist",
+                                          "playlistTitle": extracted.title,
+                                          "items": extracted.items
+                                      ])
+                                      return
+                                  }
+                              }
+                              // Fallback 1: Official YouTube Atom XML Feed
+                              if let atomUrl = URL(string: "https://www.youtube.com/feeds/videos.xml?playlist_id=\(listId)") {
+                                  URLSession.shared.dataTask(with: atomUrl) { xmlData, _, _ in
+                                      if let xmlData = xmlData, let xml = String(data: xmlData, encoding: .utf8) {
+                                          let atom = self.extractYouTubeAtomXML(xml)
+                                          if !atom.items.isEmpty {
+                                              self.sendJSON(conn, obj: [
+                                                  "ok": true,
+                                                  "kind": "playlist",
+                                                  "playlistTitle": atom.title,
+                                                  "items": atom.items
+                                              ])
+                                              return
+                                          }
+                                      }
+                                      // Fallback 2: If URL had a v= videoId (e.g. private/Radio Mix), resolve that video cleanly
+                                      if let vid = videoId, !vid.isEmpty {
+                                          self.fetchSingleYouTubeOEmbed(videoId: vid) { item in
+                                              self.sendJSON(conn, obj: [
+                                                  "ok": true,
+                                                  "kind": "single",
+                                                  "playlistTitle": item["title"] as? String ?? "YouTube Video",
+                                                  "items": [item]
+                                              ])
+                                          }
+                                      } else {
+                                          self.sendJSON(conn, status: "400 Bad Request", obj: [
+                                              "ok": false,
+                                              "error": "Playlist is empty or set to Private on YouTube."
+                                          ])
+                                      }
+                                  }.resume()
+                              }
+                          }.resume()
+                          return
+                      }
+
+                      if let vid = videoId, !vid.isEmpty {
+                          fetchSingleYouTubeOEmbed(videoId: vid) { [weak self] item in
+                              self?.sendJSON(conn, obj: [
+                                  "ok": true,
+                                  "kind": "single",
+                                  "playlistTitle": item["title"] as? String ?? "YouTube Video",
+                                  "items": [item]
+                              ])
+                          }
+                          return
+                      }
+                  }
+
+                  // 2. Spotify Track / Playlist / Album (embed page scrape via URLSession, zero CORS!)
+                  if host.contains("spotify.com") {
+                      let pathComps = parsedUrl.pathComponents.filter { $0 != "/" }
+                      if let kindIdx = pathComps.firstIndex(where: { $0 == "track" || $0 == "playlist" || $0 == "album" }),
+                         kindIdx + 1 < pathComps.count {
+                          let kind = pathComps[kindIdx]
+                          let spId = pathComps[kindIdx + 1]
+                          if kind == "playlist" || kind == "album",
+                             let embedUrl = URL(string: "https://open.spotify.com/embed/\(kind)/\(spId)") {
+                              var req = URLRequest(url: embedUrl)
+                              req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+                              URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+                                  guard let self = self else { return }
+                                  var items: [[String: Any]] = []
+                                  var plTitle = "Spotify \(kind.capitalized)"
+                                  if let data = data, let html = String(data: data, encoding: .utf8),
+                                     let rx = try? NSRegularExpression(pattern: "<script id=\"__NEXT_DATA__\"[^>]*>([\\s\\S]*?)</script>"),
+                                     let m = rx.firstMatch(in: html, range: NSRange(location: 0, length: (html as NSString).length)),
+                                     let jsonData = (html as NSString).substring(with: m.range(at: 1)).data(using: .utf8),
+                                     let root = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                                     let entity = (((root["props"] as? [String: Any])?["pageProps"] as? [String: Any])?["state"] as? [String: Any])?["data"] as? [String: Any],
+                                     let entityObj = entity["entity"] as? [String: Any] {
+                                      plTitle = entityObj["name"] as? String ?? plTitle
+                                      let trackList = entityObj["trackList"] as? [[String: Any]] ?? []
+                                      for tr in trackList {
+                                          let uri = tr["uri"] as? String ?? ""
+                                          let tid = uri.split(separator: ":").last.map(String.init) ?? ""
+                                          guard !tid.isEmpty else { continue }
+                                          items.append([
+                                              "sourceType": "spotify",
+                                              "sourceUrl": "https://open.spotify.com/track/\(tid)",
+                                              "spotifyUri": "spotify:track:\(tid)",
+                                              "title": tr["title"] as? String ?? "Untitled",
+                                              "artist": tr["subtitle"] as? String ?? "Spotify",
+                                              "durationMs": tr["duration"] as? Int ?? 180000
+                                          ])
+                                      }
+                                  }
+                                  if !items.isEmpty {
+                                      self.sendJSON(conn, obj: ["ok": true, "kind": "playlist", "playlistTitle": plTitle, "items": items])
+                                  } else {
+                                      self.sendJSON(conn, status: "404 Not Found", obj: ["ok": false, "error": "Spotify playlist unavailable"])
+                                  }
+                              }.resume()
+                              return
+                          }
+                      }
+                  }
+
+                  sendJSON(conn, status: "404 Not Found", obj: ["ok": false, "error": "Use direct client fallback"])
+              }
+
               private func handleSearchKaraoke(query: String, conn: NWConnection) {
                   let q = (query + " karaoke instrumental").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
                   guard let url = URL(string: "https://www.youtube.com/results?search_query=\(q)") else {
@@ -231,6 +600,12 @@ jobs:
                       let comps = URLComponents(string: "http://localhost\(fullTarget)")
                       var rawPath = comps?.path ?? "/"
 
+                      // Native iPad/iPhone API for YouTube Playlists / Mixes / Videos & Spotify Playlists (Zero CORS!)
+                      if rawPath == "/api/resolve-url" {
+                          let targetUrl = comps?.queryItems?.first(where: { $0.name == "url" })?.value ?? ""
+                          self.handleResolveUrl(targetUrl: targetUrl, conn: conn)
+                          return
+                      }
                       // Native iPad/iPhone API for 1-Tap Karaoke Backing Search
                       if rawPath == "/api/search-karaoke" {
                           let q = comps?.queryItems?.first(where: { $0.name == "q" })?.value ?? ""
@@ -660,7 +1035,7 @@ jobs:
                   PRODUCT_BUNDLE_IDENTIFIER: com.aoidon.karaoke
                   PRODUCT_NAME: AOIDON
                   MARKETING_VERSION: "${VER_NUM}"
-                  CURRENT_PROJECT_VERSION: "131"
+                  CURRENT_PROJECT_VERSION: "132"
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1,2"
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
