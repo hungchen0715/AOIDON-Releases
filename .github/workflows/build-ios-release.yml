@@ -91,7 +91,7 @@ jobs:
             <key>CFBundleShortVersionString</key>
             <string>${VER_NUM}</string>
             <key>CFBundleVersion</key>
-            <string>133</string>
+            <string>134</string>
             <key>LSRequiresIPhoneOS</key>
             <true/>
             <key>UILaunchScreen</key>
@@ -668,13 +668,15 @@ jobs:
               private var ytClipView: PassThroughClipView!
               private var ytWebView: WKWebView!
               private var server: LocalBundleServer?
-              private var ytDirectMode = false
+              private var ytDirectMode = true
               private var ytModalHidden = false
               private var ytRectVisible = false
               private var ytMounted = false
+              private var ytDesiredAutoplay = true
               private var ytCurrentVideoId = ""
               private var ytErrorCheckTicks = 0
               private var ytPollTimer: Timer?
+              private var lastWebRecoveryAt: Date = .distantPast
               private let topBarClipInset: CGFloat = 58
 
               private var safariUserAgent: String {
@@ -683,6 +685,9 @@ jobs:
                   }
                   return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
               }
+
+              // Kaleydo Mixxx (KOMOSYouTubeChannelPlayer) proven mobile Safari UA for m.youtube.com inline playback
+              private let mobileYouTubeUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
               override func viewDidLoad() {
                   super.viewDidLoad()
@@ -753,7 +758,8 @@ jobs:
                   ytConfig.preferences.javaScriptCanOpenWindowsAutomatically = true
                   if #available(iOS 14.0, *) {
                       ytConfig.defaultWebpagePreferences.allowsContentJavaScript = true
-                      ytConfig.defaultWebpagePreferences.preferredContentMode = (UIDevice.current.userInterfaceIdiom == .pad) ? .desktop : .mobile
+                      // Match Kaleydo Mixxx KOMOSYouTubeChannelPlayer: always force .mobile so m.youtube.com serves lightweight inline HTML5 <video>
+                      ytConfig.defaultWebpagePreferences.preferredContentMode = .mobile
                   }
 
                   let ytUcc = WKUserContentController()
@@ -763,7 +769,7 @@ jobs:
                   ytWebView = WKWebView(frame: CGRect(x: 16, y: 80, width: 340, height: 220), configuration: ytConfig)
                   ytWebView.uiDelegate = self
                   ytWebView.navigationDelegate = self
-                  ytWebView.customUserAgent = safariUserAgent
+                  ytWebView.customUserAgent = mobileYouTubeUserAgent
                   ytWebView.isOpaque = true
                   ytWebView.backgroundColor = .black
                   ytWebView.scrollView.isScrollEnabled = false
@@ -795,51 +801,88 @@ jobs:
                   ytWebView.isHidden = !show
               }
 
-              private func mountYouTube(videoId: String, directMode: Bool, forceReload: Bool = false) {
+              private func injectFullBleedYouTubeCSS() {
+                  // Ported directly from Kaleydo Mixxx (KOMOSYouTubeChannelPlayer.injectFullBleedPlayerCSS)
+                  let cssJS = """
+                  (function(){
+                    if (!document.getElementById('aoidon-yt-pip-css')) {
+                      var s = document.createElement('style');
+                      s.id = 'aoidon-yt-pip-css';
+                      s.textContent = 'html,body{background:#000!important;overflow:hidden!important;margin:0!important;padding:0!important;}ytm-mobile-topbar-renderer,ytm-single-column-watch-next-results-renderer,.mobile-topbar-header,.watch-below-the-player,.related-chips-slot-wrapper,ytm-engagement-panel,.ytm-autonav-bar,.open-app-button,#header-bar{display:none!important;}#player-container-id,.player-container,#movie_player,.html5-video-player{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-width:100vw!important;max-height:100vh!important;z-index:9999!important;background:#000!important;}video{width:100%!important;height:100%!important;object-fit:contain!important;}';
+                      (document.head || document.documentElement).appendChild(s);
+                    }
+                    window.scrollTo(0, 0);
+                  })();
+                  """
+                  ytWebView.evaluateJavaScript(cssJS, completionHandler: nil)
+              }
+
+              private func playYouTubeInline() {
+                  ytDesiredAutoplay = true
+                  let js = """
+                  (function(){
+                    var skip = document.querySelector('.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern');
+                    if (skip) skip.click();
+                    var v = document.querySelector('video');
+                    if (v) {
+                      v.setAttribute('playsinline', 'true');
+                      v.setAttribute('webkit-playsinline', 'true');
+                      v.muted = false;
+                      v.play().catch(function(){
+                        var b = document.querySelector('.ytp-large-play-button, button[aria-label="Play"], .player-control-play-pause-icon');
+                        if (b) b.click();
+                      });
+                    } else {
+                      var b = document.querySelector('.ytp-large-play-button, button[aria-label="Play"], .player-control-play-pause-icon');
+                      if (b) b.click();
+                    }
+                  })();
+                  """
+                  ytWebView.evaluateJavaScript(js, completionHandler: nil)
+              }
+
+              private func mountYouTube(videoId: String, directMode: Bool = true, autoplay: Bool = true, forceReload: Bool = false) {
                   let safeId = videoId.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "", options: .regularExpression)
-                  if !forceReload && ytMounted && ytCurrentVideoId == safeId && ytDirectMode == directMode {
+                  guard !safeId.isEmpty else { return }
+                  // Always prefer Kaleydo Mixxx direct m.youtube.com mode on iOS/iPadOS (avoids Error 153 & black /embed/ frames!)
+                  let useDirect = true
+                  if !forceReload && ytMounted && ytCurrentVideoId == safeId && ytDirectMode == useDirect {
                       updateYTVisibility()
+                      if autoplay { playYouTubeInline() }
                       return
                   }
                   ytPollTimer?.invalidate()
                   ytPollTimer = nil
                   ytCurrentVideoId = safeId
-                  ytDirectMode = directMode
+                  ytDirectMode = useDirect
+                  ytDesiredAutoplay = autoplay
                   ytErrorCheckTicks = 0
                   ytMounted = true
                   ytModalHidden = false
                   updateYTVisibility()
 
-                  if directMode {
-                      ytWebView.scrollView.isScrollEnabled = true
-                      if let url = URL(string: "https://m.youtube.com/watch?v=\(safeId)") {
-                          var req = URLRequest(url: url)
-                          req.setValue("https://m.youtube.com/", forHTTPHeaderField: "Referer")
-                          ytWebView.load(req)
-                      }
-                  } else {
-                      ytWebView.scrollView.isScrollEnabled = false
-                      // Load YouTube /embed/ directly as top-level document with real Referer: https://www.youtube.com/
-                      // (Avoids fake baseURL loadHTMLString & nested iframe Error 153 completely!)
-                      if let url = URL(string: "https://www.youtube.com/embed/\(safeId)?playsinline=1&autoplay=1&rel=0&cc_load_policy=1&fs=1&modestbranding=1") {
-                          var req = URLRequest(url: url)
-                          req.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-                          req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
-                          ytWebView.load(req)
-                      }
+                  ytWebView.scrollView.isScrollEnabled = false
+                  ytWebView.scrollView.bounces = false
+                  if let url = URL(string: "https://m.youtube.com/watch?v=\(safeId)&playsinline=1") {
+                      var req = URLRequest(url: url)
+                      req.setValue("https://m.youtube.com/", forHTTPHeaderField: "Referer")
+                      ytWebView.load(req)
                   }
 
-                  ytPollTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+                  ytPollTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
                       guard let self = self, self.ytMounted else { return }
                       self.ytErrorCheckTicks += 1
                       let js = """
                       (function(){
+                        var skip = document.querySelector('.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern');
+                        if (skip) skip.click();
                         var errEl = document.querySelector('.ytp-error, .ytp-error-content');
-                        var errText = errEl ? (errEl.innerText || '') : '';
                         var v = document.querySelector('video');
                         if (!v) {
-                          return { hasVideo: false, hasError: Boolean(errEl || (document.body && /Error 153|Video unavailable|Watch on YouTube/i.test(document.body.innerText || ''))), errText: errText };
+                          return { hasVideo: false, hasError: Boolean(errEl || (document.body && /Error 153|Video unavailable/i.test(document.body.innerText || ''))) };
                         }
+                        v.setAttribute('playsinline', 'true');
+                        v.setAttribute('webkit-playsinline', 'true');
                         return {
                           hasVideo: true,
                           hasError: Boolean(errEl),
@@ -851,13 +894,7 @@ jobs:
                       """
                       self.ytWebView.evaluateJavaScript(js) { res, _ in
                           guard let dict = res as? [String: Any] else { return }
-                          let hasError = dict["hasError"] as? Bool ?? false
                           let hasVideo = dict["hasVideo"] as? Bool ?? false
-                          // Auto-fallback to Direct YouTube (m.youtube.com) if /embed/ is blocked by publisher or fails to mount <video>
-                          if !self.ytDirectMode && (hasError || (!hasVideo && self.ytErrorCheckTicks >= 12)) {
-                              self.mountYouTube(videoId: self.ytCurrentVideoId, directMode: true, forceReload: true)
-                              return
-                          }
                           if hasVideo {
                               self.forwardYTEventToMain(dict)
                           }
@@ -865,49 +902,47 @@ jobs:
                   }
               }
 
+              func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+                  let now = Date()
+                  guard now.timeIntervalSince(lastWebRecoveryAt) > 2.0 else { return }
+                  lastWebRecoveryAt = now
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                      guard let self = self else { return }
+                      if webView === self.ytWebView && self.ytMounted && !self.ytCurrentVideoId.isEmpty {
+                          self.mountYouTube(videoId: self.ytCurrentVideoId, directMode: true, autoplay: self.ytDesiredAutoplay, forceReload: true)
+                      } else {
+                          webView.reload()
+                      }
+                  }
+              }
+
               func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-                  if webView === ytWebView && ytMounted && !ytDirectMode && !ytCurrentVideoId.isEmpty {
-                      mountYouTube(videoId: ytCurrentVideoId, directMode: true, forceReload: true)
+                  let nsErr = error as NSError
+                  if nsErr.code == NSURLErrorCancelled { return }
+                  if webView === ytWebView && ytMounted && !ytCurrentVideoId.isEmpty {
+                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                          guard let self = self, self.ytMounted else { return }
+                          self.mountYouTube(videoId: self.ytCurrentVideoId, directMode: true, autoplay: self.ytDesiredAutoplay, forceReload: true)
+                      }
                   }
               }
 
               func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-                  if webView === ytWebView && ytMounted && !ytDirectMode && !ytCurrentVideoId.isEmpty {
-                      mountYouTube(videoId: ytCurrentVideoId, directMode: true, forceReload: true)
-                  }
+                  let nsErr = error as NSError
+                  if nsErr.code == NSURLErrorCancelled { return }
               }
 
               func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
                   if webView === ytWebView && ytMounted {
-                      if ytDirectMode {
-                          // Hide mobile YouTube top header so video player sits cleanly at top of player frame
-                          let cssJs = """
-                          (function(){
-                            var st = document.getElementById('aoidon-yt-css');
-                            if (!st) {
-                              st = document.createElement('style');
-                              st.id = 'aoidon-yt-css';
-                              st.textContent = 'ytm-mobile-topbar-renderer, #header-bar { display: none !important; } body { background: #000 !important; }';
-                              document.head.appendChild(st);
-                            }
-                            window.scrollTo(0, 0);
-                            var v = document.querySelector('video');
-                            if (v && v.paused) { v.play().catch(function(){}); }
-                          })();
-                          """
-                          ytWebView.evaluateJavaScript(cssJs, completionHandler: nil)
-                      } else {
-                          // Kick off inline playback automatically once /embed/ finishes loading
-                          let playJs = """
-                          (function(){
-                            var v = document.querySelector('video');
-                            if (v && v.paused) { v.play().catch(function(){}); }
-                            var btn = document.querySelector('.ytp-large-play-button');
-                            if (btn && (!v || v.paused)) { try { btn.click(); } catch(e) {} }
-                          })();
-                          """
-                          DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                              self?.ytWebView.evaluateJavaScript(playJs, completionHandler: nil)
+                      injectFullBleedYouTubeCSS()
+                      if ytDesiredAutoplay {
+                          DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                              self?.injectFullBleedYouTubeCSS()
+                              self?.playYouTubeInline()
+                          }
+                          DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                              self?.injectFullBleedYouTubeCSS()
+                              self?.playYouTubeInline()
                           }
                       }
                   }
@@ -944,9 +979,11 @@ jobs:
                       switch cmd {
                       case "mount":
                           let vid = body["videoId"] as? String ?? ""
-                          let direct = body["directMode"] as? Bool ?? false
+                          let direct = body["directMode"] as? Bool ?? true
+                          let ap = body["autoplay"] as? Bool ?? true
+                          let force = body["forceReload"] as? Bool ?? false
                           if !vid.isEmpty {
-                              self.mountYouTube(videoId: vid, directMode: direct)
+                              self.mountYouTube(videoId: vid, directMode: direct, autoplay: ap, forceReload: force)
                           }
                       case "rect":
                           let x = CGFloat((body["x"] as? NSNumber)?.doubleValue ?? 0)
@@ -956,13 +993,15 @@ jobs:
                           let vis = body["visible"] as? Bool ?? true
                           self.ytRectVisible = vis && w > 20 && h > 20
                           self.ytWebView.frame = CGRect(x: x, y: y - self.topBarClipInset, width: w, height: h)
+                          self.ytClipView.bringSubviewToFront(self.ytWebView)
                           self.updateYTVisibility()
                       case "setHidden":
                           self.ytModalHidden = body["hidden"] as? Bool ?? false
                           self.updateYTVisibility()
                       case "play":
-                          self.ytWebView.evaluateJavaScript("var v=document.querySelector('video');if(v){v.play().catch(function(){});}else{var b=document.querySelector('.ytp-large-play-button');if(b)b.click();}", completionHandler: nil)
+                          self.playYouTubeInline()
                       case "pause":
+                          self.ytDesiredAutoplay = false
                           self.ytWebView.evaluateJavaScript("var v=document.querySelector('video');if(v)v.pause();", completionHandler: nil)
                       case "seek":
                           let sec = (body["seconds"] as? NSNumber)?.doubleValue ?? 0
@@ -1034,7 +1073,7 @@ jobs:
                   PRODUCT_BUNDLE_IDENTIFIER: com.aoidon.karaoke
                   PRODUCT_NAME: AOIDON
                   MARKETING_VERSION: "${VER_NUM}"
-                  CURRENT_PROJECT_VERSION: "133"
+                  CURRENT_PROJECT_VERSION: "134"
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1,2"
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
