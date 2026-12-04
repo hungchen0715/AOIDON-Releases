@@ -91,7 +91,7 @@ jobs:
             <key>CFBundleShortVersionString</key>
             <string>${VER_NUM}</string>
             <key>CFBundleVersion</key>
-            <string>135</string>
+            <string>136</string>
             <key>LSRequiresIPhoneOS</key>
             <true/>
             <key>UILaunchScreen</key>
@@ -246,12 +246,12 @@ jobs:
                         let text = String(data: data, encoding: .utf8) else { return }
                   if isSSE {
                       let chunk = Data("data: \(text)\n\n".utf8)
-                      conn.send(content: chunk, completion: .contentProcessed { [weak self] err in
+                      conn.send(content: chunk, isComplete: false, completion: .contentProcessed { [weak self] err in
                           if err != nil { self?.alive = false }
                       })
                   } else {
                       let frame = LocalBundleServer.buildWSFrame(opcode: 0x1, payload: Data(text.utf8))
-                      conn.send(content: frame, completion: .contentProcessed { [weak self] err in
+                      conn.send(content: frame, isComplete: false, completion: .contentProcessed { [weak self] err in
                           if err != nil { self?.alive = false }
                       })
                   }
@@ -592,7 +592,8 @@ jobs:
                   let accept = Data(Insecure.SHA1.hash(data: Data(magic.utf8))).base64EncodedString()
                   let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
                   let client = RelayClient(conn: conn, isSSE: false)
-                  conn.send(content: Data(resp.utf8), completion: .contentProcessed { [weak self] err in
+                  // CRITICAL (matches KOMOSWebView.swift line 320): isComplete MUST be false so NWConnection does NOT send TCP FIN after 101 handshake!
+                  conn.send(content: Data(resp.utf8), isComplete: false, completion: .contentProcessed { [weak self] err in
                       guard let self = self, err == nil else { conn.cancel(); return }
                       self.receiveWSLoop(client: client, buffer: Data())
                   })
@@ -649,11 +650,11 @@ jobs:
                               return
                           } else if opcode == 0x9 {
                               let pong = Self.buildWSFrame(opcode: 0xA, payload: payload)
-                              client.conn.send(content: pong, completion: .contentProcessed { _ in })
+                              client.conn.send(content: pong, isComplete: false, completion: .contentProcessed { _ in })
                           } else if opcode == 0x1, let text = String(data: payload, encoding: .utf8) {
                               if text == "ka" {
                                   let ka = Self.buildWSFrame(opcode: 0x1, payload: Data("ka".utf8))
-                                  client.conn.send(content: ka, completion: .contentProcessed { _ in })
+                                  client.conn.send(content: ka, isComplete: false, completion: .contentProcessed { _ in })
                               } else if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
                                   self.relayQueue.async {
                                       self.handleRelayMessage(obj, from: client)
@@ -700,12 +701,23 @@ jobs:
                   """
               }
 
+              private func closeGracefully(_ conn: NWConnection) {
+                  conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                      conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
+                          conn.cancel()
+                      }
+                      DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+                          conn.cancel()
+                      }
+                  })
+              }
+
               private func sendResponse(_ conn: NWConnection, status: String = "200 OK", contentType: String, body: Data) {
                   let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Spotify-Token\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
                   var payload = Data(header.utf8)
                   payload.append(body)
-                  conn.send(content: payload, completion: .contentProcessed { _ in
-                      conn.cancel()
+                  conn.send(content: payload, isComplete: false, completion: .contentProcessed { [weak self] _ in
+                      self?.closeGracefully(conn)
                   })
               }
 
@@ -1226,7 +1238,7 @@ jobs:
                       let roomCode = comps?.queryItems?.first(where: { $0.name == "room" })?.value ?? ""
                       let name = comps?.queryItems?.first(where: { $0.name == "name" })?.value ?? "Phone Mic"
                       let pid = comps?.queryItems?.first(where: { $0.name == "playerId" })?.value ?? ""
-                      conn.send(content: Data(sseHeader.utf8), completion: .contentProcessed { [weak self] err in
+                      conn.send(content: Data(sseHeader.utf8), isComplete: false, completion: .contentProcessed { [weak self] err in
                           guard let self = self, err == nil else { conn.cancel(); return }
                           self.relayQueue.async {
                               self.sseSessions[sessionId] = client
@@ -1758,7 +1770,7 @@ jobs:
                   PRODUCT_BUNDLE_IDENTIFIER: com.aoidon.karaoke
                   PRODUCT_NAME: AOIDON
                   MARKETING_VERSION: "${VER_NUM}"
-                  CURRENT_PROJECT_VERSION: "135"
+                  CURRENT_PROJECT_VERSION: "136"
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1,2"
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
