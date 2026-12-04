@@ -91,7 +91,7 @@ jobs:
             <key>CFBundleShortVersionString</key>
             <string>${VER_NUM}</string>
             <key>CFBundleVersion</key>
-            <string>134</string>
+            <string>135</string>
             <key>LSRequiresIPhoneOS</key>
             <true/>
             <key>UILaunchScreen</key>
@@ -134,32 +134,570 @@ jobs:
           </plist>
           EOF
 
+          # Generate Apple-compatible 800-day TLS PKCS#12 identity + iOS .mobileconfig so the iPad App
+          # can run its own native HTTPS (port 19788) + WSS/SSE QR Phone Mic relay completely standalone!
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout /tmp/aoidon-lan.key \
+            -out /tmp/aoidon-lan.crt \
+            -days 800 \
+            -subj "/CN=AOIDON Stage Local CA/O=AOIDON" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign" \
+            -addext "extendedKeyUsage=serverAuth" \
+            -addext "subjectAltName=DNS:localhost,DNS:aoidon.local,IP:127.0.0.1"
+          openssl pkcs12 -export \
+            -inkey /tmp/aoidon-lan.key \
+            -in /tmp/aoidon-lan.crt \
+            -out ios-shell/WebBundle/aoidon-lan.p12 \
+            -passout pass:aoidon \
+            -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 || \
+          openssl pkcs12 -export \
+            -inkey /tmp/aoidon-lan.key \
+            -in /tmp/aoidon-lan.crt \
+            -out ios-shell/WebBundle/aoidon-lan.p12 \
+            -passout pass:aoidon
+          openssl x509 -in /tmp/aoidon-lan.crt -outform DER -out /tmp/aoidon-lan.cer
+          python3 - << 'PYCFG'
+          import base64, hashlib
+          der = open("/tmp/aoidon-lan.cer", "rb").read()
+          b64 = base64.b64encode(der).decode("ascii")
+          b64_wrapped = "\n\t\t\t\t".join(b64[i:i+64] for i in range(0, len(b64), 64))
+          fp = hashlib.sha256(der).hexdigest()[:16]
+          cfg = f"""<?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          \t<key>PayloadContent</key>
+          \t<array>
+          \t\t<dict>
+          \t\t\t<key>PayloadCertificateFileName</key>
+          \t\t\t<string>AOIDON-Stage-CA.cer</string>
+          \t\t\t<key>PayloadContent</key>
+          \t\t\t<data>
+          \t\t\t\t{b64_wrapped}
+          \t\t\t</data>
+          \t\t\t<key>PayloadDescription</key>
+          \t\t\t<string>Trusts the AOIDON iPad/iPhone Stage server for zero-warning wireless phone microphones.</string>
+          \t\t\t<key>PayloadDisplayName</key>
+          \t\t\t<string>AOIDON Stage Local CA</string>
+          \t\t\t<key>PayloadIdentifier</key>
+          \t\t\t<string>local.aoidon.ios.ca.{fp}.root</string>
+          \t\t\t<key>PayloadType</key>
+          \t\t\t<string>com.apple.security.root</string>
+          \t\t\t<key>PayloadUUID</key>
+          \t\t\t<string>A01D0N00-1111-4222-8333-{fp[:12].upper()}</string>
+          \t\t\t<key>PayloadVersion</key>
+          \t\t\t<integer>1</integer>
+          \t\t</dict>
+          \t</array>
+          \t<key>PayloadDescription</key>
+          \t<string>Optional trust profile for AOIDON Wireless Phone Mic on your local Wi-Fi.</string>
+          \t<key>PayloadDisplayName</key>
+          \t<string>AOIDON Stage Local CA</string>
+          \t<key>PayloadIdentifier</key>
+          \t<string>local.aoidon.ios.ca.{fp}</string>
+          \t<key>PayloadOrganization</key>
+          \t<string>AOIDON</string>
+          \t<key>PayloadRemovalDisallowed</key>
+          \t<false/>
+          \t<key>PayloadType</key>
+          \t<string>Configuration</string>
+          \t<key>PayloadUUID</key>
+          \t<string>A01D0N00-2222-4333-8444-{fp[:12].upper()}</string>
+          \t<key>PayloadVersion</key>
+          \t<integer>1</integer>
+          </dict>
+          </plist>
+          """
+          open("ios-shell/WebBundle/aoidon.mobileconfig", "w", encoding="utf-8").write(cfg)
+          print("Generated aoidon-lan.p12 & aoidon.mobileconfig OK")
+          PYCFG
+
           cat << 'EOF' > ios-shell/AOIDON/AppDelegate.swift
           import UIKit
           import WebKit
           import AVFoundation
           import Network
+          import CryptoKit
+          import Security
+          import Darwin
+
+          final class RelayClient {
+              let id = UUID().uuidString
+              let conn: NWConnection
+              let isSSE: Bool
+              var role: String = "" // "host" | "player"
+              var roomCode: String = ""
+              var playerId: String = ""
+              var name: String = "Phone Mic"
+              var color: String = "#F59E0B"
+              var slotIndex: Int = 0
+              var transport: String { isSSE ? "sse" : "ws" }
+              var alive = true
+
+              init(conn: NWConnection, isSSE: Bool) {
+                  self.conn = conn
+                  self.isSSE = isSSE
+              }
+
+              func sendJSON(_ obj: [String: Any]) {
+                  guard alive,
+                        let data = try? JSONSerialization.data(withJSONObject: obj),
+                        let text = String(data: data, encoding: .utf8) else { return }
+                  if isSSE {
+                      let chunk = Data("data: \(text)\n\n".utf8)
+                      conn.send(content: chunk, completion: .contentProcessed { [weak self] err in
+                          if err != nil { self?.alive = false }
+                      })
+                  } else {
+                      let frame = LocalBundleServer.buildWSFrame(opcode: 0x1, payload: Data(text.utf8))
+                      conn.send(content: frame, completion: .contentProcessed { [weak self] err in
+                          if err != nil { self?.alive = false }
+                      })
+                  }
+              }
+          }
+
+          final class RelayRoom {
+              let code: String
+              var hostKey: String
+              var host: RelayClient?
+              var players: [RelayClient] = []
+              var lastStageState: [String: Any]? = nil
+
+              init(code: String, hostKey: String, host: RelayClient) {
+                  self.code = code
+                  self.hostKey = hostKey
+                  self.host = host
+              }
+
+              func publicRoster() -> [[String: Any]] {
+                  return players.sorted(by: { $0.slotIndex < $1.slotIndex }).map { p in
+                      [
+                          "id": p.playerId,
+                          "name": p.name,
+                          "color": p.color,
+                          "slotIndex": p.slotIndex,
+                          "transport": p.transport,
+                          "audioMode": "pitch+audio"
+                      ]
+                  }
+              }
+          }
 
           final class LocalBundleServer {
-              private var listener: NWListener?
+              private var httpListener: NWListener?
+              private var httpsListener: NWListener?
               private let rootDir: URL
               let port: UInt16 = 19787
+              let httpsPort: UInt16 = 19788
+              private(set) var httpsActive = false
+
+              private let relayQueue = DispatchQueue(label: "com.aoidon.relay", qos: .userInteractive)
+              private var rooms: [String: RelayRoom] = [:]
+              private var sseSessions: [String: RelayClient] = [:]
+              private var playerSeq = 1
 
               init(rootDir: URL) {
                   self.rootDir = rootDir
               }
 
+              static func getWiFiIPv4() -> String? {
+                  var ifaddr: UnsafeMutablePointer<ifaddrs>? = nil
+                  guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+                  defer { freeifaddrs(ifaddr) }
+                  var fallback: String? = nil
+                  var ptr: UnsafeMutablePointer<ifaddrs>? = first
+                  while let cur = ptr {
+                      let flags = Int32(cur.pointee.ifa_flags)
+                      let isUp = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+                      let isLoopback = (flags & IFF_LOOPBACK) != 0
+                      if isUp && !isLoopback, let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                          let name = String(cString: cur.pointee.ifa_name)
+                          var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                          if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                              let ip = String(cString: hostname)
+                              if !ip.isEmpty && !ip.hasPrefix("169.254.") {
+                                  if name == "en0" { return ip }
+                                  if fallback == nil && (name.hasPrefix("en") || name.hasPrefix("bridge")) {
+                                      fallback = ip
+                                  }
+                              }
+                          }
+                      }
+                      ptr = cur.pointee.ifa_next
+                  }
+                  return fallback
+              }
+
+              private func loadTLSOptions() -> NWProtocolTLS.Options? {
+                  let p12Url = rootDir.appendingPathComponent("aoidon-lan.p12")
+                  guard let p12Data = try? Data(contentsOf: p12Url) else { return nil }
+                  var items: CFArray?
+                  let opts: [String: Any] = [kSecImportExportPassphrase as String: "aoidon"]
+                  let status = SecPKCS12Import(p12Data as CFData, opts as CFDictionary, &items)
+                  guard status == errSecSuccess,
+                        let arr = items as? [[String: Any]],
+                        let first = arr.first,
+                        let rawIdentity = first[kSecImportItemIdentity as String] else {
+                      return nil
+                  }
+                  let secIdent = rawIdentity as! SecIdentity
+                  guard let nwIdentity = sec_identity_create(secIdent) else { return nil }
+                  let tlsOptions = NWProtocolTLS.Options()
+                  sec_protocol_options_set_local_identity(tlsOptions.securityProtocolOptions, nwIdentity)
+                  return tlsOptions
+              }
+
               func start() {
                   do {
-                      let params = NWParameters.tcp
-                      listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
-                      listener?.newConnectionHandler = { [weak self] conn in
+                      let tcpOpts = NWProtocolTCP.Options()
+                      tcpOpts.noDelay = true
+                      let params = NWParameters(tls: nil, tcp: tcpOpts)
+                      params.allowLocalEndpointReuse = true
+                      httpListener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+                      httpListener?.newConnectionHandler = { [weak self] conn in
                           self?.handleConnection(conn)
                       }
-                      listener?.start(queue: .global(qos: .userInitiated))
+                      httpListener?.start(queue: .global(qos: .userInitiated))
                   } catch {
-                      print("LocalBundleServer failed: \(error)")
+                      print("LocalBundleServer HTTP failed: \(error)")
                   }
+
+                  if let tlsOpts = loadTLSOptions() {
+                      do {
+                          let tcpOpts = NWProtocolTCP.Options()
+                          tcpOpts.noDelay = true
+                          let tlsParams = NWParameters(tls: tlsOpts, tcp: tcpOpts)
+                          tlsParams.allowLocalEndpointReuse = true
+                          httpsListener = try NWListener(using: tlsParams, on: NWEndpoint.Port(rawValue: httpsPort)!)
+                          httpsListener?.newConnectionHandler = { [weak self] conn in
+                              self?.handleConnection(conn)
+                          }
+                          httpsListener?.start(queue: .global(qos: .userInitiated))
+                          httpsActive = true
+                      } catch {
+                          print("LocalBundleServer HTTPS failed: \(error)")
+                      }
+                  }
+              }
+
+              static func buildWSFrame(opcode: UInt8, payload: Data) -> Data {
+                  var out = Data()
+                  out.append(0x80 | (opcode & 0x0F))
+                  let len = payload.count
+                  if len < 126 {
+                      out.append(UInt8(len))
+                  } else if len <= 65535 {
+                      out.append(126)
+                      out.append(UInt8((len >> 8) & 0xFF))
+                      out.append(UInt8(len & 0xFF))
+                  } else {
+                      out.append(127)
+                      for shift in stride(from: 56, through: 0, by: -8) {
+                          out.append(UInt8((len >> shift) & 0xFF))
+                      }
+                  }
+                  out.append(payload)
+                  return out
+              }
+
+              private func generateRoomCode() -> String {
+                  let chars = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+                  for _ in 0..<30 {
+                      let code = String((0..<4).map { _ in chars.randomElement()! })
+                      if rooms[code] == nil { return code }
+                  }
+                  return "AOID"
+              }
+
+              private func relayLeave(_ client: RelayClient) {
+                  client.alive = false
+                  let code = client.roomCode
+                  guard !code.isEmpty, let room = rooms[code] else { return }
+                  if client.role == "host" {
+                      if room.host === client {
+                          for p in room.players {
+                              p.sendJSON(["type": "room_closed", "reason": "Host ended the session."])
+                          }
+                          rooms.removeValue(forKey: code)
+                      }
+                  } else if client.role == "player" {
+                      room.players.removeAll(where: { $0 === client })
+                      room.host?.sendJSON([
+                          "type": "roster_update",
+                          "code": code,
+                          "players": room.publicRoster()
+                      ])
+                  }
+              }
+
+              private func handleRelayMessage(_ msg: [String: Any], from client: RelayClient) {
+                  let type = (msg["type"] as? String) ?? ""
+                  let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+
+                  switch type {
+                  case "ping":
+                      let t = (msg["t"] as? NSNumber)?.intValue ?? nowMs
+                      client.sendJSON(["type": "pong", "t": t, "st": nowMs])
+
+                  case "create_room":
+                      let prefRaw = ((msg["code"] as? String) ?? "").uppercased().filter { $0.isLetter || $0.isNumber }
+                      let reqKey = (msg["key"] as? String) ?? ""
+                      if prefRaw.count >= 4, let existing = rooms[prefRaw], !reqKey.isEmpty, existing.hostKey == reqKey {
+                          existing.host = client
+                          client.role = "host"
+                          client.roomCode = prefRaw
+                          client.sendJSON([
+                              "type": "room_created",
+                              "code": prefRaw,
+                              "key": existing.hostKey,
+                              "players": existing.publicRoster(),
+                              "reclaimed": true
+                          ])
+                          return
+                      }
+                      relayLeave(client)
+                      let code = (prefRaw.count >= 4 && rooms[prefRaw] == nil) ? String(prefRaw.prefix(8)) : generateRoomCode()
+                      let key = reqKey.count >= 12 ? reqKey : UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24).description
+                      let room = RelayRoom(code: code, hostKey: key, host: client)
+                      rooms[code] = room
+                      client.role = "host"
+                      client.roomCode = code
+                      client.sendJSON([
+                          "type": "room_created",
+                          "code": code,
+                          "key": key,
+                          "players": []
+                      ])
+
+                  case "join_room":
+                      let code = ((msg["code"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                      guard let room = rooms[code] else {
+                          client.sendJSON(["type": "error", "code": "ROOM_NOT_FOUND", "message": "Room \(code) not found. Open Phone Mic QR on iPad first."])
+                          return
+                      }
+                      relayLeave(client)
+                      let reqPid = (msg["playerId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                      if let reqPid = reqPid, !reqPid.isEmpty {
+                          room.players.removeAll(where: { $0.playerId == reqPid })
+                      }
+                      if room.players.count >= 4 {
+                          client.sendJSON(["type": "error", "code": "ROOM_FULL", "message": "Room is full (max 4 singers)."])
+                          return
+                      }
+                      let used = Set(room.players.map { $0.slotIndex })
+                      var slot = 0
+                      while used.contains(slot) { slot += 1 }
+                      let colors = ["#F59E0B", "#10B981", "#38BDF8", "#F43F5E"]
+                      client.role = "player"
+                      client.roomCode = code
+                      client.slotIndex = slot
+                      client.playerId = (reqPid?.isEmpty == false ? reqPid! : "p_\(playerSeq)")
+                      playerSeq += 1
+                      let rawName = ((msg["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                      client.name = rawName.isEmpty ? "Phone Mic \(slot + 1)" : String(rawName.prefix(20))
+                      client.color = (msg["color"] as? String) ?? colors[slot % colors.count]
+                      room.players.append(client)
+
+                      let roster = room.publicRoster()
+                      client.sendJSON([
+                          "type": "joined",
+                          "code": code,
+                          "playerId": client.playerId,
+                          "slotIndex": client.slotIndex,
+                          "color": client.color,
+                          "transport": client.transport,
+                          "st": nowMs,
+                          "players": roster
+                      ])
+                      if let st = room.lastStageState {
+                          var stMsg = st
+                          stMsg["type"] = "stage_state"
+                          client.sendJSON(stMsg)
+                      }
+                      room.host?.sendJSON([
+                          "type": "roster_update",
+                          "code": code,
+                          "players": roster
+                      ])
+
+                  case "pitch":
+                      guard client.role == "player", let room = rooms[client.roomCode], let host = room.host else { return }
+                      var out: [String: Any] = [
+                          "type": "pitch",
+                          "playerId": client.playerId,
+                          "slotIndex": client.slotIndex,
+                          "confidence": (msg["confidence"] as? NSNumber)?.doubleValue ?? 0,
+                          "rms": (msg["rms"] as? NSNumber)?.doubleValue ?? 0,
+                          "ts": (msg["ts"] as? NSNumber)?.intValue ?? nowMs,
+                          "rt": nowMs,
+                          "timestamp": (msg["timestamp"] as? NSNumber)?.intValue ?? nowMs
+                      ]
+                      if let f = (msg["frequency"] as? NSNumber)?.doubleValue { out["frequency"] = f }
+                      if let m = (msg["midi"] as? NSNumber)?.doubleValue { out["midi"] = m }
+                      host.sendJSON(out)
+
+                  case "audio_chunk":
+                      guard client.role == "player", let room = rooms[client.roomCode], let host = room.host else { return }
+                      host.sendJSON([
+                          "type": "audio_chunk",
+                          "playerId": client.playerId,
+                          "sampleRate": (msg["sampleRate"] as? NSNumber)?.intValue ?? 16000,
+                          "pcm16Base64": (msg["pcm16Base64"] as? String) ?? "",
+                          "ts": (msg["ts"] as? NSNumber)?.intValue ?? nowMs
+                      ])
+
+                  case "webrtc_offer", "webrtc_answer", "webrtc_ice":
+                      guard let room = rooms[client.roomCode] else { return }
+                      var out: [String: Any] = ["type": type]
+                      if let sdp = msg["sdp"] { out["sdp"] = sdp }
+                      if let cand = msg["candidate"] { out["candidate"] = cand }
+                      if client.role == "player" {
+                          out["playerId"] = client.playerId
+                          room.host?.sendJSON(out)
+                      } else if client.role == "host", let targetId = msg["playerId"] as? String,
+                                let target = room.players.first(where: { $0.playerId == targetId }) {
+                          out["playerId"] = targetId
+                          target.sendJSON(out)
+                      }
+
+                  case "stage_control":
+                      guard client.role == "player", let room = rooms[client.roomCode], let host = room.host,
+                            let action = msg["action"] as? String else { return }
+                      host.sendJSON(["type": "stage_control", "playerId": client.playerId, "action": action])
+
+                  case "stage_state":
+                      guard client.role == "host", let room = rooms[client.roomCode] else { return }
+                      room.lastStageState = msg
+                      for p in room.players {
+                          p.sendJSON(msg)
+                      }
+
+                  default:
+                      break
+                  }
+              }
+
+              private func upgradeWebSocket(headerText: String, conn: NWConnection) {
+                  var wsKey = ""
+                  for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+                      if line.lowercased().hasPrefix("sec-websocket-key:") {
+                          wsKey = line.dropFirst("sec-websocket-key:".count).trimmingCharacters(in: .whitespaces)
+                          break
+                      }
+                  }
+                  guard !wsKey.isEmpty else { conn.cancel(); return }
+                  let magic = wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                  let accept = Data(Insecure.SHA1.hash(data: Data(magic.utf8))).base64EncodedString()
+                  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+                  let client = RelayClient(conn: conn, isSSE: false)
+                  conn.send(content: Data(resp.utf8), completion: .contentProcessed { [weak self] err in
+                      guard let self = self, err == nil else { conn.cancel(); return }
+                      self.receiveWSLoop(client: client, buffer: Data())
+                  })
+              }
+
+              private func receiveWSLoop(client: RelayClient, buffer: Data) {
+                  client.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+                      guard let self = self else { return }
+                      if error != nil || (isComplete && (data == nil || data!.isEmpty)) {
+                          self.relayQueue.async { self.relayLeave(client) }
+                          client.conn.cancel()
+                          return
+                      }
+                      var buf = buffer
+                      if let d = data { buf.append(d) }
+
+                      while buf.count >= 2 {
+                          let b0 = buf[buf.startIndex]
+                          let b1 = buf[buf.startIndex + 1]
+                          let opcode = b0 & 0x0F
+                          let masked = (b1 & 0x80) != 0
+                          var payloadLen = UInt64(b1 & 0x7F)
+                          var offset = 2
+                          if payloadLen == 126 {
+                              if buf.count < 4 { break }
+                              payloadLen = (UInt64(buf[buf.startIndex + 2]) << 8) | UInt64(buf[buf.startIndex + 3])
+                              offset = 4
+                          } else if payloadLen == 127 {
+                              if buf.count < 10 { break }
+                              payloadLen = 0
+                              for i in 0..<8 {
+                                  payloadLen = (payloadLen << 8) | UInt64(buf[buf.startIndex + 2 + i])
+                              }
+                              offset = 10
+                          }
+                          let maskLen = masked ? 4 : 0
+                          let totalLen = offset + maskLen + Int(payloadLen)
+                          if buf.count < totalLen { break }
+
+                          var payload = Data(buf[(buf.startIndex + offset + maskLen)..<(buf.startIndex + totalLen)])
+                          if masked {
+                              let maskStart = buf.startIndex + offset
+                              let m0 = buf[maskStart], m1 = buf[maskStart + 1], m2 = buf[maskStart + 2], m3 = buf[maskStart + 3]
+                              let mask = [m0, m1, m2, m3]
+                              for i in 0..<payload.count {
+                                  payload[i] ^= mask[i % 4]
+                              }
+                          }
+                          buf.removeFirst(totalLen)
+
+                          if opcode == 0x8 {
+                              self.relayQueue.async { self.relayLeave(client) }
+                              client.conn.cancel()
+                              return
+                          } else if opcode == 0x9 {
+                              let pong = Self.buildWSFrame(opcode: 0xA, payload: payload)
+                              client.conn.send(content: pong, completion: .contentProcessed { _ in })
+                          } else if opcode == 0x1, let text = String(data: payload, encoding: .utf8) {
+                              if text == "ka" {
+                                  let ka = Self.buildWSFrame(opcode: 0x1, payload: Data("ka".utf8))
+                                  client.conn.send(content: ka, completion: .contentProcessed { _ in })
+                              } else if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
+                                  self.relayQueue.async {
+                                      self.handleRelayMessage(obj, from: client)
+                                  }
+                              }
+                          }
+                      }
+                      self.receiveWSLoop(client: client, buffer: buf)
+                  }
+              }
+
+              private func renderJoinPageHTML(hostOnly: String, roomCode: String) -> String {
+                  let safeRoom = roomCode.uppercased().filter { $0.isLetter || $0.isNumber }
+                  let targetScheme = httpsActive ? "https" : "http"
+                  let targetPort = httpsActive ? httpsPort : port
+                  let micUrl = "\(targetScheme)://\(hostOnly):\(targetPort)/mic\(safeRoom.isEmpty ? "" : "?room=\(safeRoom)")"
+                  let healthUrl = "\(targetScheme)://\(hostOnly):\(targetPort)/api/health"
+                  return """
+                  <!doctype html>
+                  <html lang="en"><head>
+                  <meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+                  <title>AOIDON · Connect Phone Mic</title>
+                  <style>
+                  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#0d0c0b;color:#faf8f5;font-family:-apple-system,BlinkMacSystemFont,sans-serif;}
+                  .card{width:100%;max-width:420px;background:#191715;border:1px solid #2e2a26;border-radius:20px;padding:22px;display:flex;flex-direction:column;gap:14px;}
+                  .badge{display:inline-flex;align-self:flex-start;background:rgba(245,158,11,.15);color:#f59e0b;border:1px solid rgba(245,158,11,.4);padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;}
+                  h1{margin:0;font-size:22px;}p{margin:0;font-size:13px;line-height:1.55;color:#a8a29e;}
+                  .btn{display:block;width:100%;text-align:center;text-decoration:none;border-radius:14px;padding:14px 16px;font-size:15px;font-weight:800;box-sizing:border-box;}
+                  .btn-primary{background:#f59e0b;color:#141210;}.btn-sec{background:#27231f;color:#faf8f5;border:1px solid #2e2a26;}
+                  .steps{background:#12100e;border:1px solid #2e2a26;border-radius:14px;padding:12px 14px;font-size:12px;color:#a8a29e;line-height:1.6;}
+                  .steps b{color:#faf8f5;}
+                  </style></head><body>
+                  <div class="card">
+                    <div class="badge">🎤 AOIDON IPAD STAGE · ROOM \(safeRoom)</div>
+                    <h1>Turn Your Phone Into a Stage Mic</h1>
+                    <p id="st">Checking secure microphone link…</p>
+                    <a class="btn btn-primary" href="\(micUrl)">Continue to Wireless Mic Now →</a>
+                    <div class="steps"><b>First time on Safari:</b> Tap <b>Continue to Wireless Mic Now</b> → tap <i>Show Details → Visit this website</i> once. AOIDON auto-switches to HTTPS POST+SSE if Safari blocks WebSockets!</div>
+                    <a class="btn btn-sec" href="/aoidon.mobileconfig">Optional: Install iOS Trust Profile</a>
+                  </div>
+                  <script>
+                  fetch("\(healthUrl)",{mode:"cors",cache:"no-store"}).then(function(r){if(r.ok)location.replace("\(micUrl)");}).catch(function(){document.getElementById("st").textContent="Tap Continue below to unlock your microphone.";});
+                  </script></body></html>
+                  """
               }
 
               private func sendResponse(_ conn: NWConnection, status: String = "200 OK", contentType: String, body: Data) {
@@ -584,56 +1122,203 @@ jobs:
 
               private func handleConnection(_ conn: NWConnection) {
                   conn.start(queue: .global(qos: .userInitiated))
-                  conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
-                      guard let self = self, let data = data, let req = String(data: data, encoding: .utf8) else {
+                  readHTTPRequest(conn: conn, buffer: Data())
+              }
+
+              private func readHTTPRequest(conn: NWConnection, buffer: Data) {
+                  conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+                      guard let self = self else { return }
+                      if error != nil {
                           conn.cancel()
                           return
                       }
-                      let firstLine = req.components(separatedBy: "\r\n").first ?? "GET / HTTP/1.1"
-                      let parts = firstLine.components(separatedBy: " ")
-                      let method = parts.first ?? "GET"
-                      if method == "OPTIONS" {
-                          self.sendResponse(conn, status: "204 No Content", contentType: "text/plain", body: Data())
+                      var buf = buffer
+                      if let d = data { buf.append(d) }
+                      let sep = Data("\r\n\r\n".utf8)
+                      guard let range = buf.range(of: sep) else {
+                          if isComplete || buf.count > 131072 { conn.cancel(); return }
+                          self.readHTTPRequest(conn: conn, buffer: buf)
                           return
                       }
-                      let fullTarget = parts.count > 1 ? parts[1] : "/"
-                      let comps = URLComponents(string: "http://localhost\(fullTarget)")
-                      var rawPath = comps?.path ?? "/"
-
-                      // Native iPad/iPhone API for YouTube Playlists / Mixes / Videos & Spotify Playlists (Zero CORS!)
-                      if rawPath == "/api/resolve-url" {
-                          let targetUrl = comps?.queryItems?.first(where: { $0.name == "url" })?.value ?? ""
-                          self.handleResolveUrl(targetUrl: targetUrl, conn: conn)
+                      let headerData = buf.subdata(in: buf.startIndex..<range.lowerBound)
+                      let bodyData = buf.subdata(in: range.upperBound..<buf.endIndex)
+                      guard let headerText = String(data: headerData, encoding: .utf8) else {
+                          conn.cancel()
                           return
                       }
-                      // Native iPad/iPhone API for 1-Tap Karaoke Backing Search
-                      if rawPath == "/api/search-karaoke" {
-                          let q = comps?.queryItems?.first(where: { $0.name == "q" })?.value ?? ""
-                          self.handleSearchKaraoke(query: q, conn: conn)
+                      var contentLength = 0
+                      for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+                          if line.lowercased().hasPrefix("content-length:") {
+                              let v = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                              contentLength = Int(v) ?? 0
+                              break
+                          }
+                      }
+                      if contentLength > 0 && bodyData.count < contentLength && !isComplete && buf.count < 524288 {
+                          self.readHTTPRequest(conn: conn, buffer: buf)
                           return
                       }
-                      if rawPath == "/api/health" {
-                          self.sendResponse(conn, contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true,\"app\":\"AOIDON-iOS\"}".utf8))
-                          return
-                      }
-                      // Return JSON 404 for unknown /api/* paths so frontend falls back cleanly to direct LRCLIB / oEmbed
-                      if rawPath.hasPrefix("/api/") {
-                          self.sendResponse(conn, status: "404 Not Found", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"Use direct client fallback\"}".utf8))
-                          return
-                      }
-
-                      if rawPath == "/" || rawPath.isEmpty {
-                          rawPath = "/index.html"
-                      }
-                      let cleanRel = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                      var fileURL = self.rootDir.appendingPathComponent(cleanRel)
-                      if !FileManager.default.fileExists(atPath: fileURL.path) {
-                          fileURL = self.rootDir.appendingPathComponent("index.html")
-                      }
-                      let body = (try? Data(contentsOf: fileURL)) ?? Data()
-                      let mime = Self.mimeType(for: fileURL.pathExtension.lowercased())
-                      self.sendResponse(conn, contentType: mime, body: body)
+                      self.dispatchHTTPRequest(headerText: headerText, bodyData: bodyData, conn: conn)
                   }
+              }
+
+              private func dispatchHTTPRequest(headerText: String, bodyData: Data, conn: NWConnection) {
+                  let lines = headerText.components(separatedBy: "\r\n")
+                  let firstLine = lines.first ?? "GET / HTTP/1.1"
+                  let parts = firstLine.components(separatedBy: " ")
+                  let method = parts.first ?? "GET"
+                  if method == "OPTIONS" {
+                      sendResponse(conn, status: "204 No Content", contentType: "text/plain", body: Data())
+                      return
+                  }
+
+                  // Handle WebSocket upgrade (for both iPad Host & Phone Mic clients!)
+                  if headerText.lowercased().contains("upgrade: websocket") {
+                      upgradeWebSocket(headerText: headerText, conn: conn)
+                      return
+                  }
+
+                  var hostHeader = ""
+                  for line in lines.dropFirst() {
+                      if line.lowercased().hasPrefix("host:") {
+                          hostHeader = line.dropFirst("host:".count).trimmingCharacters(in: .whitespaces)
+                          break
+                      }
+                  }
+
+                  let fullTarget = parts.count > 1 ? parts[1] : "/"
+                  let comps = URLComponents(string: "http://localhost\(fullTarget)")
+                  var rawPath = comps?.path ?? "/"
+
+                  // Native iPad/iPhone API for YouTube Playlists / Mixes / Videos & Spotify Playlists (Zero CORS!)
+                  if rawPath == "/api/resolve-url" {
+                      let targetUrl = comps?.queryItems?.first(where: { $0.name == "url" })?.value ?? ""
+                      handleResolveUrl(targetUrl: targetUrl, conn: conn)
+                      return
+                  }
+                  // Native iPad/iPhone API for 1-Tap Karaoke Backing Search
+                  if rawPath == "/api/search-karaoke" {
+                      let q = comps?.queryItems?.first(where: { $0.name == "q" })?.value ?? ""
+                      handleSearchKaraoke(query: q, conn: conn)
+                      return
+                  }
+                  if rawPath == "/api/health" {
+                      let wifiIP = Self.getWiFiIPv4()
+                      let ips = wifiIP != nil ? [wifiIP!] : []
+                      var obj: [String: Any] = [
+                          "ok": true,
+                          "app": "AOIDON-iOS",
+                          "lanIps": ips,
+                          "httpPort": Int(port),
+                          "supportsSseFallback": true,
+                          "supportsWebRtcAudio": true
+                      ]
+                      if httpsActive { obj["httpsPort"] = Int(httpsPort) }
+                      sendJSON(conn, obj: obj)
+                      return
+                  }
+
+                  // Kaleydo-style HTTPS SSE Downlink for iPhone Safari self-signed fallback
+                  if rawPath == "/api/mic/events" {
+                      let sseHeader = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+                      let client = RelayClient(conn: conn, isSSE: true)
+                      let sessionId = client.id
+                      let roomCode = comps?.queryItems?.first(where: { $0.name == "room" })?.value ?? ""
+                      let name = comps?.queryItems?.first(where: { $0.name == "name" })?.value ?? "Phone Mic"
+                      let pid = comps?.queryItems?.first(where: { $0.name == "playerId" })?.value ?? ""
+                      conn.send(content: Data(sseHeader.utf8), completion: .contentProcessed { [weak self] err in
+                          guard let self = self, err == nil else { conn.cancel(); return }
+                          self.relayQueue.async {
+                              self.sseSessions[sessionId] = client
+                              let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+                              client.sendJSON(["type": "sse_ready", "sessionId": sessionId, "st": nowMs])
+                              if !roomCode.isEmpty {
+                                  self.handleRelayMessage([
+                                      "type": "join_room",
+                                      "code": roomCode,
+                                      "name": name,
+                                      "playerId": pid
+                                  ], from: client)
+                              }
+                          }
+                      })
+                      conn.stateUpdateHandler = { [weak self] st in
+                          if case .failed = st {
+                              self?.relayQueue.async {
+                                  self?.sseSessions.removeValue(forKey: sessionId)
+                                  self?.relayLeave(client)
+                              }
+                          } else if case .cancelled = st {
+                              self?.relayQueue.async {
+                                  self?.sseSessions.removeValue(forKey: sessionId)
+                                  self?.relayLeave(client)
+                              }
+                          }
+                      }
+                      return
+                  }
+
+                  // Kaleydo-style HTTPS POST Uplink for SSE-fallback phone mics
+                  if rawPath == "/api/mic/send" && method == "POST" {
+                      guard let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+                            let sessionId = obj["sessionId"] as? String else {
+                          sendJSON(conn, status: "400 Bad Request", obj: ["ok": false, "error": "Invalid JSON"])
+                          return
+                      }
+                      relayQueue.async { [weak self] in
+                          guard let self = self, let client = self.sseSessions[sessionId] else {
+                              self?.sendJSON(conn, status: "404 Not Found", obj: ["ok": false, "error": "Session expired"])
+                              return
+                          }
+                          if let list = obj["messages"] as? [[String: Any]] {
+                              for m in list { self.handleRelayMessage(m, from: client) }
+                          } else if let m = obj["msg"] as? [String: Any] {
+                              self.handleRelayMessage(m, from: client)
+                          }
+                          let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+                          self.sendJSON(conn, obj: ["ok": true, "st": nowMs])
+                      }
+                      return
+                  }
+
+                  // Plain HTTP /join onboarding page -> auto-redirects to HTTPS /mic
+                  if rawPath == "/join" {
+                      let wifiIP = Self.getWiFiIPv4() ?? "127.0.0.1"
+                      let hostOnly = hostHeader.split(separator: ":").first.map(String.init) ?? wifiIP
+                      let roomCode = comps?.queryItems?.first(where: { $0.name == "room" })?.value ?? ""
+                      let html = renderJoinPageHTML(hostOnly: hostOnly, roomCode: roomCode)
+                      sendResponse(conn, contentType: "text/html; charset=utf-8", body: Data(html.utf8))
+                      return
+                  }
+
+                  if rawPath == "/aoidon.mobileconfig" {
+                      let cfgUrl = rootDir.appendingPathComponent("aoidon.mobileconfig")
+                      let data = (try? Data(contentsOf: cfgUrl)) ?? Data()
+                      sendResponse(conn, contentType: "application/x-apple-aspen-config", body: data)
+                      return
+                  }
+
+                  if rawPath == "/mic" {
+                      rawPath = "/mic.html"
+                  }
+
+                  // Return JSON 404 for unknown /api/* paths so frontend falls back cleanly to direct LRCLIB / oEmbed
+                  if rawPath.hasPrefix("/api/") {
+                      sendResponse(conn, status: "404 Not Found", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"Use direct client fallback\"}".utf8))
+                      return
+                  }
+
+                  if rawPath == "/" || rawPath.isEmpty {
+                      rawPath = "/index.html"
+                  }
+                  let cleanRel = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                  var fileURL = rootDir.appendingPathComponent(cleanRel)
+                  if !FileManager.default.fileExists(atPath: fileURL.path) {
+                      fileURL = rootDir.appendingPathComponent("index.html")
+                  }
+                  let body = (try? Data(contentsOf: fileURL)) ?? Data()
+                  let mime = Self.mimeType(for: fileURL.pathExtension.lowercased())
+                  sendResponse(conn, contentType: mime, body: body)
               }
 
               private static func mimeType(for ext: String) -> String {
@@ -1073,7 +1758,7 @@ jobs:
                   PRODUCT_BUNDLE_IDENTIFIER: com.aoidon.karaoke
                   PRODUCT_NAME: AOIDON
                   MARKETING_VERSION: "${VER_NUM}"
-                  CURRENT_PROJECT_VERSION: "134"
+                  CURRENT_PROJECT_VERSION: "135"
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1,2"
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
